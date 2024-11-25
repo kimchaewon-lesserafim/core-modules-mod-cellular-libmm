@@ -61,6 +61,7 @@
 ****************************************************************************/
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 
 #include <debug/sahtrace.h>
@@ -76,43 +77,6 @@
 #define ME "libmm"
 
 static amxc_llist_t* libmm_cell_ifaces = NULL;
-
-/* Context */
-typedef struct {
-    GDBusConnection* connection;
-    MMManager* manager;
-    GCancellable* cancellable;
-    MMObject* object;
-    MMModem* modem;
-    MMModem3gpp* modem_3gpp;
-    MMModemCdma* modem_cdma;
-    MMModemSignal* modem_signal;
-} Context;
-static Context* ctx;
-
-typedef struct {
-    MMManager* manager;
-    MMObject* object;
-    GCancellable* cancellable;
-    MMSim* sim;
-} SIMContext;
-static SIMContext* sim_ctx;
-
-typedef struct {
-    MMManager* manager;
-    MMObject* object;
-    GCancellable* cancellable;
-    MMBearer* bearer;
-} BearerContext;
-static BearerContext* bearer_ctx;
-
-typedef struct {
-    MMManager* manager;
-    GCancellable* cancellable;
-    MMObject* object;
-    MMModemSimple* modem_simple;
-} SimpleContext;
-static SimpleContext* simple_ctx;
 
 static void
 libmm_modem_capability_build_string_from_mask (char* str, MMModemCapability mask) {
@@ -262,6 +226,7 @@ locate_modem(MMManager* manager,
         if(!modem) {
             continue;
         }
+        g_object_unref(modem);
 
         SAH_TRACEZ_INFO(ME, "Comparing with modem %s", mm_object_get_path(obj));
         if(g_str_equal(mm_object_get_path(obj), modem_path)) {
@@ -287,9 +252,10 @@ mm_get_manager_sync(GDBusConnection* connection) {
                                   G_DBUS_OBJECT_MANAGER_CLIENT_FLAGS_DO_NOT_AUTO_START,
                                   NULL,
                                   &error);
-    when_null_trace(manager, exit, ERROR, "error: couldn't create manager: %s",
+    when_null_trace(manager, exit, ERROR, "Manager creation failed: %s",
                     error ? error->message : "unknown error");
 exit:
+    g_clear_error(&error);
     return manager;
 }
 
@@ -314,20 +280,19 @@ mm_get_modem_sync (GDBusConnection* connection,
 
 static MMSim*
 mm_get_sim_sync (GDBusConnection* connection,
-                 const gchar* sim_path,
-                 MMManager** o_manager,
-                 MMObject** o_object) {
-    MMManager* manager;
-    GList* modems;
+                 const gchar* sim_path) {
+    MMManager* manager = NULL;
+    GList* modems = NULL;
     GList* elem;
     MMSim* result = NULL;
 
-    when_null_trace(sim_path, exit, ERROR, "Passed sim path is NULL");
+    when_null_trace(sim_path, exit, ERROR, "Passed SIM path is NULL");
 
     manager = mm_get_manager_sync(connection);
-    modems = g_dbus_object_manager_get_objects(G_DBUS_OBJECT_MANAGER(manager));
+    when_null_trace(manager, exit, ERROR, "Manager is NULL");
 
-    when_null_trace(modems, exit, ERROR, "error: couldn't find SIM at '%s': 'no modems found'", sim_path);
+    modems = g_dbus_object_manager_get_objects(G_DBUS_OBJECT_MANAGER(manager));
+    when_null_trace(modems, exit, ERROR, "SIM not found at '%s': 'no modems found'", sim_path);
 
     elem = modems;
     while(elem) {
@@ -341,28 +306,20 @@ mm_get_sim_sync (GDBusConnection* connection,
         SAH_TRACEZ_INFO(ME, "Comparing with SIM %s in modem %s", mm_modem_get_sim_path(modem), mm_object_get_path(obj));
         if(g_str_equal(sim_path, mm_modem_get_sim_path(modem))) {
             result = mm_modem_get_sim_sync(modem, NULL, &error);
-            when_failed_trace(error, exit, ERROR, "error: couldn't get SIM '%s' in modem '%s': '%s'",
+            when_failed_trace(error, exit, ERROR, "SIM '%s' get failed in modem '%s': '%s'",
                               sim_path, mm_modem_get_path(modem), error->message);
-
-            if(result && o_object) {
-                *o_object = g_object_ref(obj);
-            }
         }
 
+        g_clear_error(&error);
         g_object_unref(modem);
         elem = g_list_next(elem);
     }
 
-    when_null_trace(result, exit, ERROR, "couldn't find SIM");
+    when_null_trace(result, exit, ERROR, "SIM not found");
 
 exit:
     g_list_free_full(modems, g_object_unref);
-
-    if(o_manager) {
-        *o_manager = manager;
-    } else {
-        g_object_unref(manager);
-    }
+    g_object_unref(manager);
 
     return result;
 }
@@ -387,9 +344,7 @@ locate_bearer_in_list (GList* list,
 
 static MMBearer*
 mm_get_bearer_sync (GDBusConnection* connection,
-                    const gchar* bearer_path,
-                    MMManager** o_manager,
-                    MMObject** o_object) {
+                    const gchar* bearer_path) {
     MMManager* manager;
     GList* modems;
     GList* elem;
@@ -398,7 +353,7 @@ mm_get_bearer_sync (GDBusConnection* connection,
     manager = mm_get_manager_sync(connection);
     modems = g_dbus_object_manager_get_objects(G_DBUS_OBJECT_MANAGER(manager));
 
-    when_null_trace(modems, exit, ERROR, "error: couldn't find bearer at '%s': 'no modems found'", bearer_path);
+    when_null_trace(modems, exit, ERROR, "Bearer not found at '%s': 'no modems found'", bearer_path);
 
     elem = modems;
     while(elem) {
@@ -419,72 +374,100 @@ mm_get_bearer_sync (GDBusConnection* connection,
 
         if(modem3gpp && !g_strcmp0(mm_modem_3gpp_get_initial_eps_bearer_path(modem3gpp), bearer_path)) {
             result = mm_modem_3gpp_get_initial_eps_bearer_sync(modem3gpp, NULL, &error);
-            when_null_trace(result, exit, ERROR, "error: couldn't get initial EPS bearer object at '%s': '%s'",
+            when_null_trace(result, exit, ERROR, "Couldn't get initial EPS bearer object at '%s': '%s'",
                             mm_modem_get_path(modem),
                             error->message);
         } else {
             GList* bearers;
 
             bearers = mm_modem_list_bearers_sync(modem, NULL, &error);
-            when_failed_trace(error, exit, ERROR, "error: couldn't list bearers at '%s': '%s'",
+            when_failed_trace(error, exit, ERROR, "Couldn't list bearers at '%s': '%s'",
                               mm_modem_get_path(modem), error->message);
 
             result = locate_bearer_in_list(bearers, bearer_path);
             g_list_free_full(bearers, g_object_unref);
         }
 
-        if(result && o_object) {
-            *o_object = g_object_ref(obj);
-        }
-
 next:
-        g_clear_object(&modem);
-        g_clear_object(&modem3gpp);
+        g_clear_error(&error);
+        g_object_unref(&modem);
+        g_object_unref(&modem3gpp);
 
         elem = g_list_next(elem);
     }
 
-    when_null_trace(result, exit, ERROR, "couldn't find bearer at '%s': 'not found in any modem'\n", bearer_path)
+    when_null_trace(result, exit, ERROR, "Couldn't find bearer at '%s': 'not found in any modem'\n", bearer_path);
 
-    exit :
+exit:
     g_list_free_full(modems, g_object_unref);
 
-    if(o_manager) {
-        *o_manager = manager;
-    } else {
-        g_object_unref(manager);
-    }
+    g_object_unref(manager);
 
     return result;
 }
 
-static void
-mm_modem_simple_run_sync (GDBusConnection* connection, const gchar* modem_path, MMSimpleConnectProperties* properties, gboolean connect_flag) {
+static gboolean
+mm_modem_run_sync (MMModem* modem, libmm_cell_iface_t* cell_iface, MMBearerProperties* properties, gboolean connect_flag) {
+    MMBearer* bearer = NULL;
     GError* error = NULL;
+    int try;
+    gboolean result = FALSE, delete_result;
 
-    /* Initialize context */
-    simple_ctx = g_new0(SimpleContext, 1);
-    simple_ctx->object = mm_get_modem_sync(connection, modem_path, &simple_ctx->manager);
-
-    SAH_TRACEZ_INFO(ME, "Synchronously %sconnecting all bearers in the modem...", connect_flag ? "" : "dis");
-    simple_ctx->modem_simple = mm_object_get_modem_simple(simple_ctx->object);
+    when_null(modem, exit);
+    when_null(cell_iface, exit);
 
     if(connect_flag) {
+        when_null(properties, exit);
 
+        /* Create bearer */
+        bearer = mm_modem_create_bearer_sync(modem, properties, NULL, &error);
+        when_null_trace(bearer, exit, ERROR, "Bearer creation failed with error: %s", error ? error->message : "unkwnown");
+        strncpy(cell_iface->bearer.name, mm_bearer_get_path(bearer), sizeof(cell_iface->bearer.name) - 1);
+        SAH_TRACEZ_INFO(ME, "Bearer %s has been created", cell_iface->bearer.name);
 
-        mm_modem_simple_connect_sync(simple_ctx->modem_simple,
-                                     properties,
-                                     simple_ctx->cancellable,
-                                     &error);
-        return;
+        /* Connect the bearer
+         * If the operation gets cancelled (?!?) then retry connect a couple of times */
+        try = 0;
+        while(try < 3) {
+            g_clear_error(&error);
+            if(try) {
+                /* In case of cancelled error, the connection retry need to be delayed in order to succeed */
+                sleep(1);
+            }
+            result = mm_bearer_connect_sync(bearer, NULL, &error);
+            when_true_trace(result, exit, INFO, "Bearer %s has been connected", cell_iface->bearer.name);
 
-    } else {
-        mm_modem_simple_disconnect_sync(simple_ctx->modem_simple,
-                                        NULL,
-                                        NULL,
-                                        &error);
-        SAH_TRACEZ_INFO(ME, "Disconnect status error message:%s", error ? error->message : "unkwnown");
+            try++;
+            if(!error || !strstr(error->message, "Error.Core.Cancelled")) {
+                break;
+            }
+        }
+        SAH_TRACEZ_ERROR(ME, "Bearer %s connection failed %d time(s) with error: %s", cell_iface->bearer.name, try, error ? error->message : "unkwnown");
+        g_clear_error(&error);
+
+        /* Delete bearer that failed to connect */
+        goto delete_bearer;
+    } else if(cell_iface->bearer.name[0]) {
+delete_bearer:
+        delete_result = mm_modem_delete_bearer_sync(modem, cell_iface->bearer.name, NULL, &error);
+        if(!connect_flag) {
+            result = delete_result;
+        }
+        if(delete_result) {
+            SAH_TRACEZ_INFO(ME, "Bearer %s has been deleted", cell_iface->bearer.name);
+        } else {
+            SAH_TRACEZ_ERROR(ME, "Bearer %s deletion failed with error: %s", cell_iface->bearer.name, error ? error->message : "unkwnown");
+        }
+
+        /* Clear the bearer information from the interface entry */
+        memset(&cell_iface->bearer, 0, sizeof(cell_iface->bearer));
     }
+
+exit:
+    g_clear_error(&error);
+    g_object_unref(bearer);
+
+    return result;
 }
 
 static inline uint8_t get_octet(uint32_t val, uint32_t index) {
@@ -522,31 +505,26 @@ failure:
 static bool
 libmm_fetch_bearer_info_sync(const gchar* bearer_path, libmm_cell_bearer_t* cell_bearer) {
     bool rc = false;
-    GDBusConnection* connection;
+    GDBusConnection* connection = NULL;
+    MMBearer* bearer = NULL;
     GError* error = NULL;
     g_autoptr(MMBearerIpConfig)   ipv4_config = NULL;
 
-    when_null_trace(cell_bearer, exit, ERROR, "interface can not be null, invalid argument");
+    when_null_trace(cell_bearer, exit, ERROR, "Interface can not be null, invalid argument");
     when_str_empty(bearer_path, exit);
 
     SAH_TRACEZ_INFO(ME, "Fetching info for bearer name: %s", bearer_path);
 
     /* Setup dbus connection to use */
     connection = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
-
     when_null_trace(connection, exit, ERROR, "Couldn't get dbus: %s", error ? error->message : "unknown error");
+    g_clear_error(&error);
 
-    /* Initialize context */
-    bearer_ctx = g_new0(BearerContext, 1);
+    /* Retrieve bearer */
+    bearer = mm_get_bearer_sync(connection, bearer_path);
+    when_null_trace(bearer, exit, NOTICE, "Bearer %s not found", bearer_path);
 
-    bearer_ctx->bearer = mm_get_bearer_sync(connection,
-                                            bearer_path,
-                                            &bearer_ctx->manager,
-                                            &bearer_ctx->object);
-
-    when_null_trace(bearer_ctx->bearer, clean, NOTICE, "Bearer %s doesn't (yet?) exist", bearer_path);
-
-    ipv4_config = mm_bearer_get_ipv4_config(bearer_ctx->bearer);
+    ipv4_config = mm_bearer_get_ipv4_config(bearer);
     if(ipv4_config) {
         const gchar* method = NULL;
         const gchar** dns = NULL;
@@ -557,6 +535,7 @@ libmm_fetch_bearer_info_sync(const gchar* bearer_path, libmm_cell_bearer_t* cell
         SAH_TRACEZ_INFO(ME, "BEARER_IPV4_CONFIG_METHOD:%s", method);
         if(mm_bearer_ip_config_get_method(ipv4_config) != MM_BEARER_IP_METHOD_UNKNOWN) {
             strcpy(cell_bearer->ipv4_addr, mm_bearer_ip_config_get_address(ipv4_config));
+            strcpy(cell_bearer->ipv4_gateway, mm_bearer_ip_config_get_gateway(ipv4_config));
             prefixlen = mm_bearer_ip_config_get_prefix(ipv4_config);
             strcpy(cell_bearer->ipv4_subnetmask, ipv4addr_from_prefixlen_to_netmask(prefixlen));
             dns = mm_bearer_ip_config_get_dns(ipv4_config);
@@ -569,12 +548,14 @@ libmm_fetch_bearer_info_sync(const gchar* bearer_path, libmm_cell_bearer_t* cell
 
     }
 
-clean:
-    g_object_unref(connection);
-
     rc = true;
 
 exit:
+    g_clear_error(&error);
+    g_object_unref(ipv4_config);
+    g_object_unref(bearer);
+    g_object_unref(connection);
+
     return rc;
 }
 
@@ -582,7 +563,8 @@ exit:
 static bool
 libmm_fetch_usim_info_sync(const gchar* sim_path, libmm_cell_usim_t* cell_usim) {
     bool rc = false;
-    GDBusConnection* connection;
+    GDBusConnection* connection = NULL;
+    MMSim* sim = NULL;
     GError* error = NULL;
 
     when_null_trace(cell_usim, exit, ERROR, "interface can not be null, invalid argument");
@@ -592,27 +574,21 @@ libmm_fetch_usim_info_sync(const gchar* sim_path, libmm_cell_usim_t* cell_usim) 
 
     /* Setup dbus connection to use */
     connection = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
-
     when_null_trace(connection, exit, ERROR, "Couldn't get dbus: %s", error ? error->message : "unknown error");
 
-    /* Initialize context */
-    sim_ctx = g_new0(SIMContext, 1);
+    sim = mm_get_sim_sync(connection, sim_path);
+    when_null_trace(sim, clean, NOTICE, "No SIM available");
 
-    sim_ctx->sim = mm_get_sim_sync(connection,
-                                   sim_path,
-                                   &sim_ctx->manager,
-                                   &sim_ctx->object);
-
-    when_null_trace(sim_ctx->sim, clean, NOTICE, "No SIM available");
-
-    strcpy(cell_usim->status, mm_sim_get_active(sim_ctx->sim) ? "Valid" : "None");
-    strcpy(cell_usim->imsi, mm_sim_get_imsi(sim_ctx->sim));
-    strcpy(cell_usim->iccid, mm_sim_get_identifier(sim_ctx->sim));
+    strcpy(cell_usim->status, mm_sim_get_active(sim) ? "Valid" : "None");
+    strcpy(cell_usim->imsi, mm_sim_get_imsi(sim));
+    strcpy(cell_usim->iccid, mm_sim_get_identifier(sim));
 
     // TODO: Some mix between iface/sim info
-    // strcpy(cell_usim->network_in_use, mm_sim_get_operator_name(sim_ctx->sim));
+    // strcpy(cell_usim->network_in_use, mm_sim_get_operator_name(sim));
 
 clean:
+    g_clear_error(&error);
+    g_object_unref(sim);
     g_object_unref(connection);
 
     rc = true;
@@ -624,7 +600,13 @@ exit:
 static bool
 libmm_fetch_modem_info_sync(const gchar* modem_path, libmm_cell_iface_t* cell_iface) {
     bool rc = false;
-    GDBusConnection* connection;
+    GDBusConnection* connection = NULL;
+    MMObject* object = NULL;
+    MMModem* modem = NULL;
+    MMModem3gpp* modem_3gpp = NULL;
+    MMModemCdma* modem_cdma = NULL;
+    MMModemSignal* modem_signal = NULL;
+    MMBearer* bearer = NULL;
     GError* error = NULL;
     MMModemAccessTechnology access_technology = MM_MODEM_ACCESS_TECHNOLOGY_UNKNOWN;
     MMModemCapability* capabilities = NULL;
@@ -642,51 +624,52 @@ libmm_fetch_modem_info_sync(const gchar* modem_path, libmm_cell_iface_t* cell_if
     gchar** own_numbers = NULL;
     gchar* own_numbers_string = NULL;
 
-    when_null_trace(cell_iface, exit, ERROR, "interface can not be null, invalid argument");
+    when_null_trace(cell_iface, exit, ERROR, "Interface can not be null, invalid argument");
     when_str_empty(modem_path, exit);
 
     SAH_TRACEZ_INFO(ME, "Fetching info for cell iface: %s", modem_path);
 
     /* Setup dbus connection to use */
     connection = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
-
     when_null_trace(connection, exit, ERROR, "Couldn't get dbus: %s", error ? error->message : "unknown error");
 
     /* Initialize context */
-    ctx = g_new0(Context, 1);
-    ctx->object = mm_get_modem_sync(connection,
-                                    modem_path,
-                                    &ctx->manager);
+    object = mm_get_modem_sync(connection, modem_path, NULL);
+    when_null_trace(object, clean, NOTICE, "Modem %s not found", modem_path);
 
-    when_null_trace(ctx->object, clean, NOTICE, "No modems available");
+    modem = mm_object_get_modem(object);
+    modem_3gpp = mm_object_get_modem_3gpp(object);
+    modem_cdma = mm_object_get_modem_cdma(object);
+    modem_signal = mm_object_get_modem_signal(object);
 
-    ctx->modem = mm_object_get_modem(ctx->object);
+    if(cell_iface->bearer.name[0]) {
+        bearer = mm_get_bearer_sync(connection, cell_iface->bearer.name);
+        if(!bearer) {
+            SAH_TRACEZ_INFO(ME, "No bearer with path:%s available", cell_iface->bearer.name);
+        }
+    }
 
-    ctx->modem_3gpp = mm_object_get_modem_3gpp(ctx->object);
-    ctx->modem_cdma = mm_object_get_modem_cdma(ctx->object);
-    ctx->modem_signal = mm_object_get_modem_signal(ctx->object);
-
-    mm_modem_get_supported_capabilities(ctx->modem, &capabilities, &n_capabilities);
+    mm_modem_get_supported_capabilities(modem, &capabilities, &n_capabilities);
     libmm_common_build_capabilities_string(cell_iface->supported_access_tech, capabilities, n_capabilities);
     g_free(capabilities);
 
-    own_numbers = mm_modem_dup_own_numbers(ctx->modem);
+    own_numbers = mm_modem_dup_own_numbers(modem);
     own_numbers_string = g_strjoinv(",", own_numbers);
 
-    if(mm_modem_get_current_modes(ctx->modem, &allowed_modes, &preferred_mode)) {
+    if(mm_modem_get_current_modes(modem, &allowed_modes, &preferred_mode)) {
         allowed_modes_string = mm_modem_mode_build_string_from_mask(allowed_modes);
-        libmm_modem_preferred_mode_build_string(cell_iface->preferred_access_tech, preferred_mode, mm_modem_get_current_capabilities(ctx->modem));
+        libmm_modem_preferred_mode_build_string(cell_iface->preferred_access_tech, preferred_mode, mm_modem_get_current_capabilities(modem));
     }
 
-    access_technology = mm_modem_get_access_technologies(ctx->modem);
+    access_technology = mm_modem_get_access_technologies(modem);
     libmm_access_technology_build_csv_string_from_mask(cell_iface->current_access_tech, access_technology);
 
-    if(ctx->modem_3gpp) {
-        imei = mm_modem_3gpp_get_imei(ctx->modem_3gpp);
-        operator_name = mm_modem_3gpp_get_operator_name(ctx->modem_3gpp);
+    if(modem_3gpp) {
+        imei = mm_modem_3gpp_get_imei(modem_3gpp);
+        operator_name = mm_modem_3gpp_get_operator_name(modem_3gpp);
     }
 
-    if(MM_MODEM_STATE_CONNECTED == mm_modem_get_state(ctx->modem)) {
+    if(bearer && mm_bearer_get_connected(bearer)) {
         strcpy(cell_iface->status, "Up");
     } else {
         strcpy(cell_iface->status, "Down");
@@ -699,15 +682,18 @@ libmm_fetch_modem_info_sync(const gchar* modem_path, libmm_cell_iface_t* cell_if
 
     own_numbers_string != NULL ? strcpy(cell_iface->usim.msisdn, own_numbers_string) : strcpy(cell_iface->usim.msisdn, "");
 
-    cell_iface->signal_quality_polling_rate = mm_modem_signal_get_rate(ctx->modem_signal);
+    cell_iface->signal_quality_polling_rate = mm_modem_signal_get_rate(modem_signal);
 
+    cell_iface->rssi = 0;
+    cell_iface->rsrp = 0;
+    cell_iface->rsrq = 0;
     switch(access_technology) {
     case MM_MODEM_ACCESS_TECHNOLOGY_POTS:
     case MM_MODEM_ACCESS_TECHNOLOGY_GSM:
     case MM_MODEM_ACCESS_TECHNOLOGY_GSM_COMPACT:
     case MM_MODEM_ACCESS_TECHNOLOGY_GPRS:
     case MM_MODEM_ACCESS_TECHNOLOGY_EDGE:
-        signal = mm_modem_signal_peek_gsm(ctx->modem_signal);
+        signal = mm_modem_signal_peek_gsm(modem_signal);
         if(signal) {
             signal_value = mm_signal_get_rssi(signal);
             cell_iface->rssi = (signal_value == MM_SIGNAL_UNKNOWN) ? RSSI_GSM_LOWER_LIMIT_LEVEL : (int32_t) signal_value;
@@ -722,7 +708,7 @@ libmm_fetch_modem_info_sync(const gchar* modem_path, libmm_cell_iface_t* cell_if
     case MM_MODEM_ACCESS_TECHNOLOGY_HSPA:
     case MM_MODEM_ACCESS_TECHNOLOGY_HSPA_PLUS:
     case MM_MODEM_ACCESS_TECHNOLOGY_1XRTT:
-        signal = mm_modem_signal_peek_umts(ctx->modem_signal);
+        signal = mm_modem_signal_peek_umts(modem_signal);
         if(signal) {
             signal_value = mm_signal_get_rssi(signal);
             cell_iface->rssi = (signal_value == MM_SIGNAL_UNKNOWN) ? RSSI_UMTS_LOWER_LIMIT_LEVEL : (int32_t) signal_value;
@@ -734,7 +720,7 @@ libmm_fetch_modem_info_sync(const gchar* modem_path, libmm_cell_iface_t* cell_if
     case MM_MODEM_ACCESS_TECHNOLOGY_EVDO0:
     case MM_MODEM_ACCESS_TECHNOLOGY_EVDOA:
     case MM_MODEM_ACCESS_TECHNOLOGY_EVDOB:
-        signal = mm_modem_signal_peek_evdo(ctx->modem_signal);
+        signal = mm_modem_signal_peek_evdo(modem_signal);
         if(signal) {
             signal_value = mm_signal_get_rssi(signal);
             cell_iface->rssi = (signal_value == MM_SIGNAL_UNKNOWN) ? RSSI_UMTS_LOWER_LIMIT_LEVEL : (int32_t) signal_value;
@@ -746,7 +732,7 @@ libmm_fetch_modem_info_sync(const gchar* modem_path, libmm_cell_iface_t* cell_if
     case MM_MODEM_ACCESS_TECHNOLOGY_LTE:
     case MM_MODEM_ACCESS_TECHNOLOGY_LTE_CAT_M:
     case MM_MODEM_ACCESS_TECHNOLOGY_LTE_NB_IOT:
-        signal = mm_modem_signal_peek_lte(ctx->modem_signal);
+        signal = mm_modem_signal_peek_lte(modem_signal);
         if(signal) {
             signal_value = mm_signal_get_rssi(signal);
             SAH_TRACEZ_INFO(ME, "lte_rssi:%.2lf", signal_value);
@@ -766,7 +752,7 @@ libmm_fetch_modem_info_sync(const gchar* modem_path, libmm_cell_iface_t* cell_if
         break;
 
     case MM_MODEM_ACCESS_TECHNOLOGY_5GNR:
-        signal = mm_modem_signal_peek_nr5g(ctx->modem_signal);
+        signal = mm_modem_signal_peek_nr5g(modem_signal);
         if(signal) {
             signal_value = mm_signal_get_rssi(signal);
             cell_iface->rssi = (signal_value == MM_SIGNAL_UNKNOWN) ? RSSI_5GNR_LOWER_LIMIT_LEVEL : (int32_t) signal_value;
@@ -786,33 +772,36 @@ libmm_fetch_modem_info_sync(const gchar* modem_path, libmm_cell_iface_t* cell_if
         break;
     }
 
+    /* Sanitize RSSI, RSRP and RSRQ values, otherwise their validation will fail */
+    if((cell_iface->rssi < RSSI_5GNR_LOWER_LIMIT_LEVEL) || (cell_iface->rssi > RSSI_UPPER_LIMIT_LEVEL)) {
+        cell_iface->rssi = RSSI_5GNR_LOWER_LIMIT_LEVEL;
+    }
+    if((cell_iface->rsrp < RSRP_5GNR_LOWER_LIMIT_LEVEL) || (cell_iface->rsrp > RSRP_UPPER_LIMIT_LEVEL)) {
+        cell_iface->rsrp = RSRP_5GNR_LOWER_LIMIT_LEVEL;
+    }
+    if((cell_iface->rsrq < RSRQ_5GNR_LOWER_LIMIT_LEVEL) || (cell_iface->rsrq > RSRQ_UPPER_LIMIT_LEVEL)) {
+        cell_iface->rsrq = RSRQ_5GNR_LOWER_LIMIT_LEVEL;
+    }
+
     cell_iface->upstream_max_bitrate = 50000;
     cell_iface->downstream_max_bitrate = 100000;
 
-    sim_path = mm_modem_get_sim_path(ctx->modem);
-    SAH_TRACEZ_INFO(ME, "sim_path:%s", sim_path ? sim_path : "");
-    bearer_paths = mm_modem_dup_bearer_paths(ctx->modem);
+    sim_path = mm_modem_get_sim_path(modem);
+    SAH_TRACEZ_INFO(ME, "SIM path:%s", sim_path ? sim_path : "");
+    bearer_paths = mm_modem_dup_bearer_paths(modem);
     bearer_paths_string = g_strjoinv(",", bearer_paths);
-    SAH_TRACEZ_INFO(ME, "bearer_paths:%s", bearer_paths_string ? bearer_paths_string : "");
+    SAH_TRACEZ_INFO(ME, "Bearer paths:%s", bearer_paths_string ? bearer_paths_string : "");
 
     if(g_strcmp0(sim_path, "/") != 0) {
         rc = libmm_fetch_usim_info_sync(sim_path, &cell_iface->usim);
         if(rc) {
-            SAH_TRACEZ_INFO(ME, "sim_path:%s is OK", sim_path);
-            strcpy(cell_iface->usim.name, sim_path);
-            if(ctx->modem_3gpp) {
-                (mm_modem_3gpp_get_enabled_facility_locks(ctx->modem_3gpp) == MM_MODEM_3GPP_FACILITY_NONE) ?
+            SAH_TRACEZ_INFO(ME, "SIM path:%s is OK", sim_path);
+            strncpy(cell_iface->usim.name, sim_path, sizeof(cell_iface->usim.name) - 1);
+            if(modem_3gpp) {
+                (mm_modem_3gpp_get_enabled_facility_locks(modem_3gpp) == MM_MODEM_3GPP_FACILITY_NONE) ?
                 strcpy(cell_iface->usim.pin_check, "Off") : strcpy(cell_iface->usim.pin_check, "Reboot");
-            }
-
-            if(g_strcmp0(bearer_paths_string, "/") != 0) {
-                rc = libmm_fetch_bearer_info_sync(bearer_paths_string, &cell_iface->bearer);
-                if(rc) {
-                    SAH_TRACEZ_INFO(ME, "bearer_path:%s is OK", bearer_paths_string);
-                    strcpy(cell_iface->bearer.name, bearer_paths_string);
-                } else {
-                    SAH_TRACEZ_INFO(ME, "No bearer with path:%s available", bearer_paths_string);
-                }
+            } else {
+                strcpy(cell_iface->usim.pin_check, "Off");
             }
         } else {
             SAH_TRACEZ_INFO(ME, "No SIM with path:%s available", sim_path);
@@ -822,9 +811,16 @@ libmm_fetch_modem_info_sync(const gchar* modem_path, libmm_cell_iface_t* cell_if
 clean:
     rc = true;
 
+exit:
+    g_clear_error(&error);
+    g_object_unref(bearer);
+    g_object_unref(modem_signal);
+    g_object_unref(modem_cdma);
+    g_object_unref(modem_3gpp);
+    g_object_unref(modem);
+    g_object_unref(object);
     g_object_unref(connection);
 
-exit:
     g_free(allowed_modes_string);
     g_strfreev(own_numbers);
     g_free(own_numbers_string);
@@ -837,8 +833,8 @@ exit:
 static int init_libmm_cell_iface(libmm_cell_iface_t* cell_iface, const char* name_intf) {
     int rv = -1;
 
-    SAH_TRACEZ_INFO(ME, "initializing libmm cell iface for name: %s", name_intf);
-    when_null_trace(cell_iface, exit, ERROR, "interface can not be null, invalid argument");
+    SAH_TRACEZ_INFO(ME, "Initializing libmm cell iface for name: %s", name_intf);
+    when_null_trace(cell_iface, exit, ERROR, "Interface can not be null, invalid argument");
     when_str_empty(name_intf, exit);
 
     if(libmm_fetch_modem_info_sync((const gchar* ) name_intf, cell_iface)) {
@@ -863,11 +859,11 @@ int libmm_iface_create(UNUSED const char* function_name,
     when_null_trace(args, exit, ERROR, "Passed args is NULL");
 
     when_failed_trace((amxc_var_type_of(args) != AMXC_VAR_ID_HTABLE), exit, ERROR,
-                      "args is not an htable");
+                      "Args is not an htable");
     if_name = GET_CHAR(args, "InternalName");
     when_null_trace(if_name, exit, ERROR, "Passed interface name is NULL");
 
-    SAH_TRACEZ_INFO(ME, "creating libmm cell iface info for name: %s", if_name);
+    SAH_TRACEZ_INFO(ME, "Creating libmm cell iface info for name: %s", if_name);
 
     libmm_cell_iface_t* cell_iface = calloc(1, sizeof(libmm_cell_iface_t));
     when_null_trace(cell_iface, exit, ERROR, "Unable to allocate memory");
@@ -877,7 +873,7 @@ int libmm_iface_create(UNUSED const char* function_name,
 
     amxc_llist_append(libmm_cell_ifaces, &cell_iface->it);
 
-    SAH_TRACEZ_NOTICE(ME, "allocated libmm cell iface for %s", if_name);
+    SAH_TRACEZ_NOTICE(ME, "Allocated libmm cell iface for %s", if_name);
 
     retval = 0;
 
@@ -892,7 +888,33 @@ exit:
 
 static void libmm_iface_delete(amxc_llist_it_t* it) {
     libmm_cell_iface_t* cell_iface = amxc_container_of(it, libmm_cell_iface_t, it);
-    SAH_TRACEZ_NOTICE(ME, "deallocating libmm cell iface for %s", cell_iface->name);
+
+    /* Delete current bearer before deleting the cell interface */
+    if(cell_iface->name[0] && cell_iface->bearer.name[0]) {
+        GError* error = NULL;
+        GDBusConnection* connection = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
+        MMObject* object = NULL;
+        MMModem* modem = NULL;
+
+        if(connection) {
+            /* Disconnect interface before removing it */
+            object = mm_get_modem_sync(connection, cell_iface->name, NULL);
+            if(object) {
+                modem = mm_object_get_modem(object);
+                mm_modem_run_sync(modem, cell_iface, NULL, FALSE);
+            }
+        } else {
+            SAH_TRACEZ_ERROR(ME, "Couldn't get bus: %s\n",
+                             error ? error->message : "unknown error");
+        }
+
+        g_clear_error(&error);
+        g_object_unref(modem);
+        g_object_unref(object);
+        g_object_unref(connection);
+    }
+
+    SAH_TRACEZ_NOTICE(ME, "Deallocating libmm cell iface for %s", cell_iface->name);
     free(cell_iface);
 }
 
@@ -920,11 +942,11 @@ int libmm_iface_destroy(UNUSED const char* function_name,
     when_null_trace(args, exit, ERROR, "Passed args is NULL");
 
     when_failed_trace((amxc_var_type_of(args) != AMXC_VAR_ID_HTABLE), exit, ERROR,
-                      "args is not an htable");
+                      "Args is not an htable");
     if_name = GET_CHAR(args, "InternalName");
     when_null_trace(if_name, exit, ERROR, "Passed interface name is NULL");
 
-    SAH_TRACEZ_INFO(ME, "destroy libmm cell iface for name: %s", if_name);
+    SAH_TRACEZ_INFO(ME, "Destroy libmm cell iface for name: %s", if_name);
 
     libmm_cell_iface_t* cell_iface = find_libmm_cell_iface_by_name(if_name);
     when_null_trace(cell_iface, exit, ERROR, "libmm interface is not found");
@@ -938,10 +960,22 @@ exit:
     return retval;
 }
 
+int libmm_iface_destroy_all(UNUSED const char* function_name,
+                            UNUSED amxc_var_t* args,
+                            UNUSED amxc_var_t* ret) {
+    SAH_TRACEZ_NOTICE(ME, "Destroy all libmm cell interfaces");
+    amxc_llist_delete(&libmm_cell_ifaces, libmm_iface_delete);
+
+    return 0;
+}
+
 int libmm_iface_set(UNUSED const char* function_name,
                     amxc_var_t* args,
                     UNUSED amxc_var_t* ret) {
     GDBusConnection* connection = NULL;
+    MMObject* object = NULL;
+    MMModem* modem = NULL;
+    MMModemSignal* modem_signal = NULL;
     GError* error = NULL;
     int retval = -1;
     const char* if_name = NULL;
@@ -956,49 +990,57 @@ int libmm_iface_set(UNUSED const char* function_name,
     cell_iface = find_libmm_cell_iface_by_name(if_name);
     when_null_trace(cell_iface, exit, ERROR, "Unable to find a libmm iface by name: %s", if_name);
 
-
     /* Setup dbus connection to use */
     connection = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
+    when_null_trace(connection, exit, ERROR, "Couldn't get bus: %s\n",
+                    error ? error->message : "unknown error");
+    g_clear_error(&error);
 
-    if(!connection) {
-        SAH_TRACEZ_ERROR(ME, "error: couldn't get bus: %s\n",
-                         error ? error->message : "unknown error");
-    }
+    /* Locate modem */
+    object = mm_get_modem_sync(connection, cell_iface->name, NULL);
+    when_null_trace(object, exit, ERROR, "Modem %s not found", cell_iface->name);
+    modem = mm_object_get_modem(object);
+    modem_signal = mm_object_get_modem_signal(object);
 
     if(GET_ARG(args, "Enable")) {
+        bool prev_enable = cell_iface->enable;
         cell_iface->enable = GET_BOOL(args, "Enable");
-        if(cell_iface->enable) {
-            MMSimpleConnectProperties* properties;
+        if(cell_iface->enable && !prev_enable) {
+            MMBearerProperties* properties;
+            gboolean run_result;
 
-            properties = mm_simple_connect_properties_new();
+            properties = mm_bearer_properties_new();
             if(properties) {
                 SAH_TRACEZ_NOTICE(ME, "Connecting interface: %s APN:%s", cell_iface->name, GET_CHAR(args, "APN"));
-                mm_simple_connect_properties_set_apn(properties, GET_CHAR(args, "APN"));
-                mm_simple_connect_properties_set_user(properties, GET_CHAR(args, "Username"));
-                mm_simple_connect_properties_set_password(properties, GET_CHAR(args, "Password"));
-                mm_modem_simple_run_sync(connection, if_name, properties, true);
-                strcpy(cell_iface->status, "Up");
+                mm_bearer_properties_set_apn(properties, GET_CHAR(args, "APN"));
+                mm_bearer_properties_set_allow_roaming(properties, GET_BOOL(args, "RoamingEnabled"));
+                mm_bearer_properties_set_user(properties, GET_CHAR(args, "Username"));
+                mm_bearer_properties_set_password(properties, GET_CHAR(args, "Password"));
+                run_result = mm_modem_run_sync(modem, cell_iface, properties, TRUE);
+                strcpy(cell_iface->status, run_result ? "Up" : "Down");
             } else {
-                SAH_TRACEZ_ERROR(ME, "mm_simple_connect_properties_new returns NULL");
+                SAH_TRACEZ_ERROR(ME, "mm_bearer_properties_new returns NULL");
             }
+
             g_object_unref(properties);
-        } else {
+        } else if(!cell_iface->enable && prev_enable) {
             SAH_TRACEZ_NOTICE(ME, "Disconnecting interface: %s", cell_iface->name);
-            mm_modem_simple_run_sync(connection, if_name, NULL, false);
+            mm_modem_run_sync(modem, cell_iface, NULL, FALSE);
             strcpy(cell_iface->status, "Down");
         }
-        SAH_TRACEZ_INFO(ME, "Set enable=%d", cell_iface->enable);
+        SAH_TRACEZ_INFO(ME, "Set enable=%d, status is %s", cell_iface->enable, cell_iface->status);
     } else if(GET_ARG(args, "X_PRPL-COM_SignalQualityPollingRate")) {
         cell_iface->signal_quality_polling_rate = GET_UINT32(args, "X_PRPL-COM_SignalQualityPollingRate");
-        if(ctx && ctx->modem_signal) {
-            if(!mm_modem_signal_setup_sync(ctx->modem_signal,
+        if(modem_signal) {
+            if(!mm_modem_signal_setup_sync(modem_signal,
                                            cell_iface->signal_quality_polling_rate,
                                            NULL,
                                            &error)) {
                 SAH_TRACEZ_ERROR(ME, "mm_modem_signal_setup_sync: failed with %s", error ? error->message : "unknown error");
+                g_clear_error(&error);
             }
         } else {
-            SAH_TRACEZ_ERROR(ME, "ctx->modem_signal is not initialized");
+            SAH_TRACEZ_ERROR(ME, "modem_signal is not initialized");
         }
         SAH_TRACEZ_INFO(ME, "Set signal_quality_polling_rate=%u", cell_iface->signal_quality_polling_rate);
     } else if(GET_ARG(args, "PreferredAccessTechnology")) {
@@ -1009,10 +1051,14 @@ int libmm_iface_set(UNUSED const char* function_name,
         SAH_TRACEZ_INFO(ME, "Set network_requested=%s", cell_iface->network_requested);
     }
 
-    g_object_unref(connection);
     retval = 0;
 
 exit:
+    g_clear_error(&error);
+    g_object_unref(modem_signal);
+    g_object_unref(modem);
+    g_object_unref(object);
+    g_object_unref(connection);
     return retval;
 }
 
@@ -1060,70 +1106,71 @@ exit:
     return retval;
 }
 
-static libmm_cell_usim_t* find_libmm_cell_usim_by_name(const char* usim_name) {
-    libmm_cell_iface_t* cell_iface;
-
-    SAH_TRACEZ_INFO(ME, "Searching for %s", usim_name);
-    amxc_llist_for_each(it, libmm_cell_ifaces) {
-        cell_iface = amxc_container_of(it, libmm_cell_iface_t, it);
-        SAH_TRACEZ_INFO(ME, "Comparing with %s", cell_iface->usim.name);
-        if(!strcmp(cell_iface->usim.name, usim_name)) {
-            return &cell_iface->usim;
-        }
-    }
-    return NULL;
-}
-
 int libmm_usim_set(UNUSED const char* function_name,
                    amxc_var_t* args,
                    UNUSED amxc_var_t* ret) {
     int retval = -1;
-    const char* usim_name = NULL;
-    libmm_cell_usim_t* cell_usim = NULL;
+    const char* if_name = NULL;
+    libmm_cell_iface_t* cell_iface = NULL;
 
     when_null_trace(args, exit, ERROR, "Passed args is NULL");
     when_failed_trace((amxc_var_type_of(args) != AMXC_VAR_ID_HTABLE), exit, ERROR,
                       "args is not an htable");
-    usim_name = GET_CHAR(args, "InternalName");
-    when_null_trace(usim_name, exit, ERROR, "Passed interface name is NULL");
 
-    cell_usim = find_libmm_cell_usim_by_name(usim_name);
-    when_null_trace(cell_usim, exit, ERROR, "Unable to find a libmm usim by name");
+    if_name = GET_CHAR(args, "InternalName");
+    when_null_trace(if_name, exit, ERROR, "Passed interface name is NULL");
 
-    SAH_TRACEZ_INFO(ME, "Setting for USIM %s", cell_usim->name);
+    cell_iface = find_libmm_cell_iface_by_name(if_name);
+    when_null_trace(cell_iface, exit, ERROR, "Unable to find a libmm usim by interface name");
+
+    SAH_TRACEZ_INFO(ME, "Setting for USIM %s", cell_iface->usim.name);
+
+    if(GET_ARG(args, "PIN")) {
+        strncpy(cell_iface->usim.pin, GET_CHAR(args, "PIN"), 5);
+        SAH_TRACEZ_INFO(ME, "Provided pin=%s", cell_iface->usim.pin);
+    }
 
     if(GET_ARG(args, "PINCheck")) {
-        if(*cell_usim->pin) {
+        if(*cell_iface->usim.pin) {
             const char* pin_check_value = GET_CHAR(args, "PINCheck");
+            GDBusConnection* connection = NULL;
+            MMSim* sim = NULL;
             GError* error = NULL;
+
+            connection = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
+            when_null_trace(connection, clean, ERROR, "Couldn't get dbus: %s", error ? error->message : "unknown error");
+
+            sim = mm_get_sim_sync(connection, cell_iface->usim.name);
+            when_null_trace(sim, clean, NOTICE, "No SIM available");
+
             SAH_TRACEZ_INFO(ME, "Setting pin_check to %s", pin_check_value);
             if(strcmp(pin_check_value, "Off") == 0) {
-                if(mm_sim_disable_pin_sync(sim_ctx->sim, cell_usim->pin, NULL, &error)) {
+                if(mm_sim_disable_pin_sync(sim, cell_iface->usim.pin, NULL, &error)) {
                     SAH_TRACEZ_NOTICE(ME, "PIN Check is disabled");
-                    strcpy(cell_usim->pin_check, pin_check_value);
-                    retval = 0;
+                    strcpy(cell_iface->usim.pin_check, pin_check_value);
                 } else {
                     SAH_TRACEZ_ERROR(ME, "Failed to disable PIN Check with %s error",
                                      error ? error->message : "unknown");
                 }
             } else { // We support only check the PIN with first access after (re)boot
-                if(mm_sim_enable_pin_sync(sim_ctx->sim, cell_usim->pin, NULL, &error)) {
+                if(mm_sim_enable_pin_sync(sim, cell_iface->usim.pin, NULL, &error)) {
                     SAH_TRACEZ_NOTICE(ME, "PIN Check is enabled");
-                    strcpy(cell_usim->pin_check, "Reboot");
-                    retval = 0;
+                    strcpy(cell_iface->usim.pin_check, "Reboot");
                 } else {
                     SAH_TRACEZ_ERROR(ME, "Failed to enable PIN Check with %s error",
                                      error ? error->message : "unknown");
                 }
             }
+
+clean:
+            g_clear_error(&error);
+            g_object_unref(sim);
+            g_object_unref(connection);
         } else {
             SAH_TRACEZ_ERROR(ME, "PIN has to be provided to set PINCheck");
         }
-    } else if(GET_ARG(args, "PIN")) {
-        strncpy(cell_usim->pin, GET_CHAR(args, "PIN"), 5);
-        SAH_TRACEZ_INFO(ME, "Provided pin=%s", cell_usim->pin);
-        retval = 0;
     }
+    retval = 0;
 
 exit:
     return retval;
@@ -1133,30 +1180,31 @@ int libmm_usim_retrieve(UNUSED const char* function_name,
                         amxc_var_t* args,
                         amxc_var_t* ret) {
     int retval = -1;
-    const char* usim_name = NULL;
-    libmm_cell_usim_t* cell_usim = NULL;
+    const char* if_name = NULL;
+    libmm_cell_iface_t* cell_iface = NULL;
 
     when_null(ret, exit);
     when_null_trace(args, exit, ERROR, "Passed args is NULL");
     when_failed_trace((amxc_var_type_of(args) != AMXC_VAR_ID_HTABLE), exit, ERROR,
                       "args is not an htable");
 
-    usim_name = GET_CHAR(args, "InternalName");
-    when_null_trace(usim_name, exit, ERROR, "Passed usim name is NULL");
+    if_name = GET_CHAR(args, "InternalName");
+    when_null_trace(if_name, exit, ERROR, "Passed interface name is NULL");
 
-    cell_usim = find_libmm_cell_usim_by_name(usim_name);
-    when_null_trace(cell_usim, exit, ERROR, "Unable to find a libmm usim by name");
+    cell_iface = find_libmm_cell_iface_by_name(if_name);
+    when_null_trace(cell_iface, exit, ERROR, "Unable to find a libmm usim by interface name");
 
-    SAH_TRACEZ_INFO(ME, "get data for %s", cell_usim->name);
-    libmm_fetch_usim_info_sync(usim_name, cell_usim);
+    SAH_TRACEZ_INFO(ME, "get data for %s", cell_iface->usim.name);
+    libmm_fetch_usim_info_sync(cell_iface->usim.name, &cell_iface->usim);
 
     amxc_var_set_type(ret, AMXC_VAR_ID_HTABLE);
-    amxc_var_add_key(cstring_t, ret, "Status", cell_usim->status);
-    amxc_var_add_key(cstring_t, ret, "IMSI", cell_usim->imsi);
-    amxc_var_add_key(cstring_t, ret, "ICCID", cell_usim->iccid);
-    amxc_var_add_key(cstring_t, ret, "MSISDN", cell_usim->msisdn);
-    amxc_var_add_key(cstring_t, ret, "PINCheck", cell_usim->pin_check);
-    amxc_var_add_key(cstring_t, ret, "PIN", cell_usim->pin);
+    amxc_var_add_key(cstring_t, ret, "InternalName", cell_iface->usim.name);
+    amxc_var_add_key(cstring_t, ret, "Status", cell_iface->usim.status);
+    amxc_var_add_key(cstring_t, ret, "IMSI", cell_iface->usim.imsi);
+    amxc_var_add_key(cstring_t, ret, "ICCID", cell_iface->usim.iccid);
+    amxc_var_add_key(cstring_t, ret, "MSISDN", cell_iface->usim.msisdn);
+    amxc_var_add_key(cstring_t, ret, "PINCheck", cell_iface->usim.pin_check);
+    amxc_var_add_key(cstring_t, ret, "PIN", cell_iface->usim.pin);
 
     retval = 0;
 
@@ -1164,45 +1212,35 @@ exit:
     return retval;
 }
 
-static libmm_cell_bearer_t* find_libmm_cell_bearer_by_name(const char* bearer_name) {
-    libmm_cell_iface_t* cell_iface;
-
-    SAH_TRACEZ_INFO(ME, "Searching for %s", bearer_name);
-    amxc_llist_for_each(it, libmm_cell_ifaces) {
-        cell_iface = amxc_container_of(it, libmm_cell_iface_t, it);
-        SAH_TRACEZ_INFO(ME, "Comparing with %s", cell_iface->bearer.name);
-        if(!strcmp(cell_iface->bearer.name, bearer_name)) {
-            return &cell_iface->bearer;
-        }
-    }
-    return NULL;
-}
-
 int libmm_bearer_retrieve(UNUSED const char* function_name,
                           amxc_var_t* args,
                           amxc_var_t* ret) {
     int retval = -1;
-    const char* bearer_name = NULL;
-    libmm_cell_bearer_t* cell_bearer = NULL;
+    const char* if_name = NULL;
+    libmm_cell_iface_t* cell_iface = NULL;
 
     when_null(ret, exit);
     when_null_trace(args, exit, ERROR, "Passed args is NULL");
     when_failed_trace((amxc_var_type_of(args) != AMXC_VAR_ID_HTABLE), exit, ERROR,
                       "args is not an htable");
 
-    bearer_name = GET_CHAR(args, "InternalName");
-    when_null_trace(bearer_name, exit, ERROR, "Passed bearer name is NULL");
+    if_name = GET_CHAR(args, "InternalName");
+    when_null_trace(if_name, exit, ERROR, "Passed interface name is NULL");
 
-    cell_bearer = find_libmm_cell_bearer_by_name(bearer_name);
-    when_null_trace(cell_bearer, exit, ERROR, "Unable to find a libmm bearer by name");
+    cell_iface = find_libmm_cell_iface_by_name(if_name);
+    when_null_trace(cell_iface, exit, ERROR, "Unable to find a libmm bearer by interface name");
 
-    SAH_TRACEZ_INFO(ME, "get data for %s", cell_bearer->name);
-    libmm_fetch_bearer_info_sync(bearer_name, cell_bearer);
+    if(cell_iface->bearer.name[0]) {
+        SAH_TRACEZ_INFO(ME, "get data for %s", cell_iface->bearer.name);
+        libmm_fetch_bearer_info_sync(cell_iface->bearer.name, &cell_iface->bearer);
+    }
 
     amxc_var_set_type(ret, AMXC_VAR_ID_HTABLE);
-    amxc_var_add_key(cstring_t, ret, "IPAddress", cell_bearer->ipv4_addr);
-    amxc_var_add_key(cstring_t, ret, "SubnetMask", cell_bearer->ipv4_subnetmask);
-    amxc_var_add_key(cstring_t, ret, "DNSServers", cell_bearer->dns_servers);
+    amxc_var_add_key(cstring_t, ret, "InternalName", cell_iface->bearer.name);
+    amxc_var_add_key(cstring_t, ret, "IPAddress", cell_iface->bearer.ipv4_addr);
+    amxc_var_add_key(cstring_t, ret, "GatewayIPAddress", cell_iface->bearer.ipv4_gateway);
+    amxc_var_add_key(cstring_t, ret, "SubnetMask", cell_iface->bearer.ipv4_subnetmask);
+    amxc_var_add_key(cstring_t, ret, "DNSServers", cell_iface->bearer.dns_servers);
 
     retval = 0;
 
@@ -1219,6 +1257,7 @@ static AMXM_CONSTRUCTOR libmm_module_start(void) {
     amxm_module_register(&mod, so, MOD_CELLULAR_CTRL);
     amxm_module_add_function(mod, "create-cell-iface", libmm_iface_create);
     amxm_module_add_function(mod, "destroy-cell-iface", libmm_iface_destroy);
+    amxm_module_add_function(mod, "destroy-all-cell-ifaces", libmm_iface_destroy_all);
     amxm_module_add_function(mod, "set-cell-iface-info", libmm_iface_set);
     amxm_module_add_function(mod, "retrieve-cell-iface-info", libmm_iface_retrieve);
     amxm_module_add_function(mod, "set-cell-usim-info", libmm_usim_set);

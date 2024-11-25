@@ -79,14 +79,18 @@ extern "C"
 #define RSSI_UMTS_LOWER_LIMIT_LEVEL (-117)
 #define RSSI_LTE_LOWER_LIMIT_LEVEL (-117)
 #define RSSI_5GNR_LOWER_LIMIT_LEVEL (-117)
+#define RSSI_UPPER_LIMIT_LEVEL (-25)
 #define RSRP_LTE_LOWER_LIMIT_LEVEL (-140)
 #define RSRP_5GNR_LOWER_LIMIT_LEVEL (-140)
+#define RSRP_UPPER_LIMIT_LEVEL (-44)
 #define RSRQ_LTE_LOWER_LIMIT_LEVEL (-20)
 #define RSRQ_5GNR_LOWER_LIMIT_LEVEL (-20)
+#define RSRQ_UPPER_LIMIT_LEVEL (-3)
 
 typedef struct _cell_libmm_bearer {
     char name[64]; // Equals to DM Parameter InternalName
     char ipv4_addr[17];
+    char ipv4_gateway[17];
     char ipv4_subnetmask[17];
     char dns_servers[64];
 } libmm_cell_bearer_t;
@@ -130,6 +134,10 @@ int libmm_iface_create(const char* function_name,
 int libmm_iface_destroy(const char* function_name,
                         amxc_var_t* args,
                         amxc_var_t* ret);
+
+int libmm_iface_destroy_all(const char* function_name,
+                            amxc_var_t* args,
+                            amxc_var_t* ret);
 
 int libmm_iface_set(const char* function_name,
                     amxc_var_t* args,
