@@ -71,6 +71,17 @@ extern "C"
 #include <amxc/amxc_macros.h>
 #include <amxc/amxc.h>
 #include <amxm/amxm.h>
+#include <amxp/amxp.h>
+#include <amxd/amxd_dm.h>
+#include <amxd/amxd_object.h>
+#include <amxd/amxd_object_event.h>
+
+#include <amxb/amxb.h>
+
+#include <glib.h>
+#include <gio/gio.h>
+
+#include <libmm-glib.h>
 
 // module names
 #define MOD_CELLULAR_CTRL "cellular-ctrl"
@@ -89,6 +100,7 @@ extern "C"
 
 typedef struct _cell_libmm_bearer {
     char name[64]; // Equals to DM Parameter InternalName
+    bool connected;
     char ipv4_addr[17];
     char ipv4_gateway[17];
     char ipv4_subnetmask[17];
@@ -107,8 +119,10 @@ typedef struct _cell_libmm_usim {
 
 typedef struct _cell_libmm_iface {
     bool enable;
-    char status[8];
-    char name[64]; // Equals to DM Parameter InternalName
+    char status[16];
+    char object_path[64]; // Cellular.Interface object path
+    char name[64];        // Equals to DM Parameter InternalName
+    char netdev_name[64]; // Equals to DM Parameter Name
     char imei[16];
     char supported_access_tech[128];
     char preferred_access_tech[128];
@@ -124,6 +138,10 @@ typedef struct _cell_libmm_iface {
     uint32_t downstream_max_bitrate;
     libmm_cell_usim_t usim;
     libmm_cell_bearer_t bearer;
+    bool unsupported_bearer_config;
+    MMObject* modem_object;
+    MMBearer* bearer_object;
+    MMBearerProperties* bearer_properties;
     amxc_llist_it_t it;
 } libmm_cell_iface_t;
 
