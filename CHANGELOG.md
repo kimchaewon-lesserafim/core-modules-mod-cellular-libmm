@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 
+## Release v1.0.3 - 2025-01-09(16:15:24 +0000)
+
+### Other
+
+- - [Cellular] Implement support for IPv4 connection using libmm sync API
+
 ## Release v1.0.2 - 2025-01-07(13:05:11 +0000)
 
 ### Other
