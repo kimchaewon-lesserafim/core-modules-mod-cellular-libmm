@@ -65,6 +65,8 @@
 #include <string.h>
 #include <ctype.h>
 
+#include <ipat/ipat.h>
+
 #include <debug/sahtrace.h>
 #include <debug/sahtrace_macros.h>
 
@@ -551,77 +553,108 @@ exit:
     return result;
 }
 
-static inline uint8_t get_octet(uint32_t val, uint32_t index) {
-    int shift = (index - 1) * 8;
-    int mask = 0xff << shift;
-    return (val & mask) >> shift;
+static const char*
+libmm_bearer_method_build_string(MMBearerIpMethod method) {
+    switch(method) {
+    case MM_BEARER_IP_METHOD_STATIC:
+        return "Static";
+    case MM_BEARER_IP_METHOD_PPP:
+        return "PPP";
+    case MM_BEARER_IP_METHOD_DHCP:
+        return "DHCP";
+    default:
+        return "Unknown";
+    }
 }
 
-static const char* ipv4addr_from_prefixlen_to_netmask(const uint prefixlen) {
-    SAH_TRACEZ_IN(ME);
-    uint32_t netmask_hex = 0xffffffff;
-    amxc_string_t netmask;
-    const char* ret = "";
+static bool
+libmm_fetch_bearer_info_sync_ipcfg(MMBearerIpConfig* ip_config, libmm_cell_bearer_ipcfg_t* cell_bearer_ipcfg) {
+    bool rc = false;
+    const gchar* method = libmm_bearer_method_build_string(mm_bearer_ip_config_get_method(ip_config));
+    strncpy(cell_bearer_ipcfg->method, method, sizeof(cell_bearer_ipcfg->method) - 1);
+    if(mm_bearer_ip_config_get_method(ip_config) != MM_BEARER_IP_METHOD_UNKNOWN) {
+        const gchar* address = mm_bearer_ip_config_get_address(ip_config);
+        const gchar* gateway = mm_bearer_ip_config_get_gateway(ip_config);
+        guint prefixlen = mm_bearer_ip_config_get_prefix(ip_config);
 
-    when_false(prefixlen < 33, failure);
-    when_failed(amxc_string_init(&netmask, 0), failure);
+        strncpy(cell_bearer_ipcfg->addr, address ? address : "", sizeof(cell_bearer_ipcfg->addr) - 1);
+        strncpy(cell_bearer_ipcfg->gateway, gateway ? gateway : "", sizeof(cell_bearer_ipcfg->gateway) - 1);
 
-    netmask_hex = 0xffffffff << (32 - prefixlen);
+        strncpy(cell_bearer_ipcfg->prefix, "", sizeof(cell_bearer_ipcfg->prefix) - 1);
+        int ip_family = ipat_text_family(cell_bearer_ipcfg->addr);
+        if(ip_family != AF_INET_INVALID) {
+            char* prefix = ipat_text_mask_create(ip_family, prefixlen, ipat_bits_upper, ip_family == AF_INET6);
+            if(prefix != NULL) {
+                strncpy(cell_bearer_ipcfg->prefix, prefix, sizeof(cell_bearer_ipcfg->prefix) - 1);
+                free(prefix);
+            }
+        }
 
-    amxc_string_setf(&netmask, "%d.%d.%d.%d",
-                     get_octet(netmask_hex, 4),
-                     get_octet(netmask_hex, 3),
-                     get_octet(netmask_hex, 2),
-                     get_octet(netmask_hex, 1));
+        cell_bearer_ipcfg->mtu = mm_bearer_ip_config_get_mtu(ip_config);
 
-    ret = amxc_string_take_buffer(&netmask);
-    amxc_string_clean(&netmask);
+        int prefixlen_max = (ip_family == AF_INET) ? 30 : 64;
+        if((address != NULL) && *address && prefixlen_max) {
+            rc = true; /* bearer config is supported */
+        }
+    }
 
-failure:
-    SAH_TRACEZ_OUT(ME);
-    SAH_TRACEZ_INFO(ME, "ipv4_netmask:%s", ret);
-    return ret;
+    return rc;
+}
+
+static void
+append_csv(gchar* csv_dst, const gchar** src, int dst_size) {
+    gchar* result = NULL;
+    gchar* csv_src = NULL;
+
+    when_true_trace(csv_dst == NULL, exit, ERROR, "Destination csv list is NULL");
+    when_true_trace(src == NULL, exit, ERROR, "Source csv list is NULL");
+
+    csv_src = g_strjoinv(",", (gchar**) src);
+    when_str_empty(csv_src, exit);
+
+    if(*csv_dst == '\0') {
+        result = g_strdup(csv_src);
+    } else {
+        result = g_strjoin(",", csv_dst, csv_src, NULL);
+    }
+
+    when_null_trace(result, exit, ERROR, "Result from appending lists %s and %s is NULL", csv_dst, csv_src);
+
+    g_strlcpy(csv_dst, result, dst_size);
+
+exit:
+    g_free(csv_src);
+    g_free(result);
+    return;
 }
 
 static bool
 libmm_fetch_bearer_info_sync(MMBearer* bearer, libmm_cell_bearer_t* cell_bearer) {
     bool rc = false;
     MMBearerIpConfig* ipv4_config = NULL;
+    MMBearerIpConfig* ipv6_config = NULL;
 
     when_null_trace(cell_bearer, exit, ERROR, "Interface can not be null, invalid argument");
     when_null(bearer, exit);
-
     SAH_TRACEZ_INFO(ME, "Fetching info for bearer name %s", cell_bearer->name);
+
+    memset(cell_bearer->dns_servers, 0, sizeof(cell_bearer->dns_servers));
 
     ipv4_config = mm_bearer_get_ipv4_config(bearer);
     if(ipv4_config) {
-        MMBearerIpMethod method = mm_bearer_ip_config_get_method(ipv4_config);
-        SAH_TRACEZ_INFO(ME, "BEARER_IPV4_CONFIG_METHOD:%s", mm_bearer_ip_method_get_string(method));
-        if(method == MM_BEARER_IP_METHOD_STATIC) {
-            const gchar* address = mm_bearer_ip_config_get_address(ipv4_config);
-            const gchar* gateway = mm_bearer_ip_config_get_gateway(ipv4_config);
-            guint prefixlen = mm_bearer_ip_config_get_prefix(ipv4_config);
-            const gchar** dns = mm_bearer_ip_config_get_dns(ipv4_config);
+        rc = libmm_fetch_bearer_info_sync_ipcfg(ipv4_config, &cell_bearer->ipv4);
+        append_csv(cell_bearer->dns_servers, mm_bearer_ip_config_get_dns(ipv4_config), sizeof(cell_bearer->dns_servers));
+    }
 
-            strncpy(cell_bearer->ipv4_addr, address ? address : "", sizeof(cell_bearer->ipv4_addr) - 1);
-            strncpy(cell_bearer->ipv4_gateway, gateway ? gateway : "", sizeof(cell_bearer->ipv4_gateway) - 1);
-            strncpy(cell_bearer->ipv4_subnetmask, ipv4addr_from_prefixlen_to_netmask(prefixlen), sizeof(cell_bearer->ipv4_subnetmask) - 1);
-            if(dns) {
-                gchar** dns_array_string = g_strdupv((gchar**) dns);
-                gchar* dns_string = g_strjoinv(",", dns_array_string);
-                strncpy(cell_bearer->dns_servers, dns_string ? dns_string : "", sizeof(cell_bearer->dns_servers) - 1);
-                g_strfreev(dns_array_string);
-                g_free(dns_string);
-            }
-
-            if(address) {
-                rc = true; /* bearer config is supported */
-            }
-        }
+    ipv6_config = mm_bearer_get_ipv6_config(bearer);
+    if(ipv6_config) {
+        rc = libmm_fetch_bearer_info_sync_ipcfg(ipv6_config, &cell_bearer->ipv6) || rc;
+        append_csv(cell_bearer->dns_servers, mm_bearer_ip_config_get_dns(ipv6_config), sizeof(cell_bearer->dns_servers));
     }
 
 exit:
     g_object_unref(ipv4_config);
+    g_object_unref(ipv6_config);
 
     return rc;
 }
@@ -1414,6 +1447,8 @@ int libmm_bearer_retrieve(UNUSED const char* function_name,
     int retval = -1;
     const char* obj_path = NULL;
     libmm_cell_iface_t* cell_iface = NULL;
+    amxc_var_t* ipv4_addr;
+    amxc_var_t* ipv6_addr;
 
     g_mutex_lock(&libmm_lock);
 
@@ -1447,10 +1482,22 @@ int libmm_bearer_retrieve(UNUSED const char* function_name,
 
     amxc_var_set_type(ret, AMXC_VAR_ID_HTABLE);
     amxc_var_add_key(cstring_t, ret, "InternalName", cell_iface->bearer.name);
-    amxc_var_add_key(cstring_t, ret, "IPAddress", cell_iface->bearer.ipv4_addr);
-    amxc_var_add_key(cstring_t, ret, "GatewayIPAddress", cell_iface->bearer.ipv4_gateway);
-    amxc_var_add_key(cstring_t, ret, "SubnetMask", cell_iface->bearer.ipv4_subnetmask);
     amxc_var_add_key(cstring_t, ret, "DNSServers", cell_iface->bearer.dns_servers);
+    ipv4_addr = amxc_var_add_new_key(ret, "IPv4");
+    amxc_var_set_type(ipv4_addr, AMXC_VAR_ID_HTABLE);
+    amxc_var_add_key(cstring_t, ipv4_addr, "Method", cell_iface->bearer.ipv4.method);
+    amxc_var_add_key(cstring_t, ipv4_addr, "Address", cell_iface->bearer.ipv4.addr);
+    amxc_var_add_key(cstring_t, ipv4_addr, "GatewayIPAddress", cell_iface->bearer.ipv4.gateway);
+    amxc_var_add_key(cstring_t, ipv4_addr, "SubnetMask", cell_iface->bearer.ipv4.prefix);
+    amxc_var_add_key(uint32_t, ipv4_addr, "MTU", cell_iface->bearer.ipv4.mtu);
+
+    ipv6_addr = amxc_var_add_new_key(ret, "IPv6");
+    amxc_var_set_type(ipv6_addr, AMXC_VAR_ID_HTABLE);
+    amxc_var_add_key(cstring_t, ipv6_addr, "Method", cell_iface->bearer.ipv6.method);
+    amxc_var_add_key(cstring_t, ipv6_addr, "Address", cell_iface->bearer.ipv6.addr);
+    amxc_var_add_key(cstring_t, ipv6_addr, "NextHop", cell_iface->bearer.ipv6.gateway);
+    amxc_var_add_key(cstring_t, ipv6_addr, "Prefix", cell_iface->bearer.ipv6.prefix);
+    amxc_var_add_key(uint32_t, ipv6_addr, "MTU", cell_iface->bearer.ipv6.mtu);
 
     retval = 0;
 
