@@ -98,13 +98,20 @@ extern "C"
 #define RSRQ_5GNR_LOWER_LIMIT_LEVEL (-20)
 #define RSRQ_UPPER_LIMIT_LEVEL (-3)
 
+typedef struct _cell_libmm_bearer_ipcfg {
+    char method[10];
+    char addr[40];
+    char gateway[40];
+    char prefix[25];
+    uint32_t mtu;
+} libmm_cell_bearer_ipcfg_t;
+
 typedef struct _cell_libmm_bearer {
     char name[64]; // Equals to DM Parameter InternalName
+    char dns_servers[256];
     bool connected;
-    char ipv4_addr[17];
-    char ipv4_gateway[17];
-    char ipv4_subnetmask[17];
-    char dns_servers[64];
+    libmm_cell_bearer_ipcfg_t ipv4;
+    libmm_cell_bearer_ipcfg_t ipv6;
 } libmm_cell_bearer_t;
 
 typedef struct _cell_libmm_usim {
