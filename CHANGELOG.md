@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 
+## Release v2.1.1 - 2025-03-03(10:01:02 +0000)
+
+### Other
+
+- Add extension parameters IPType for AccessPoint Datamodel
+
 ## Release v2.1.0 - 2025-02-24(07:33:25 +0000)
 
 ### Other
