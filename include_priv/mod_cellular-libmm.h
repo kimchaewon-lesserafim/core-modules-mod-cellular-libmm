@@ -99,7 +99,7 @@ extern "C"
 #define RSRQ_UPPER_LIMIT_LEVEL (-3)
 
 typedef struct _cell_libmm_bearer_ipcfg {
-    char method[10];
+    MMBearerIpMethod method;
     char addr[40];
     char gateway[40];
     char prefix[25];
@@ -146,6 +146,7 @@ typedef struct _cell_libmm_iface {
     libmm_cell_usim_t usim;
     libmm_cell_bearer_t bearer;
     bool unsupported_bearer_config;
+    bool reconnect_timer_armed;
     MMObject* modem_object;
     MMBearer* bearer_object;
     MMBearerProperties* bearer_properties;
