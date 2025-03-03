@@ -74,8 +74,8 @@
 
 #define ME "libmm"
 
-#define CHECK_MANAGER_OWNER_PERIOD  60 /* seconds */
-#define MODEM_RECONNECT_PERIOD      30 /* seconds */
+#define CHECK_MANAGER_OWNER_PERIOD  60   /* seconds */
+#define MODEM_RECONNECT_PERIOD      30   /* seconds */
 
 static GMutex libmm_lock;
 static GDBusConnection* libmm_connection = NULL;
@@ -89,6 +89,8 @@ static amxc_llist_t* libmm_cell_ifaces = NULL;
 static void libmm_get_manager (GTask* task);
 static void libmm_modem_added (MMManager* manager, MMObject* obj);
 static void libmm_modem_removed (MMManager* manager, MMObject* obj);
+
+static void reset_libmm_cell_bearer(libmm_cell_bearer_t* bearer);
 
 static void
 libmm_exit(void) {
@@ -148,7 +150,8 @@ static void detach_modem_from_cell_iface(libmm_cell_iface_t* cell_iface) {
 
     /* Remove bearer information */
     if(cell_iface->bearer.name[0]) {
-        memset(&cell_iface->bearer, 0, sizeof(cell_iface->bearer));
+        memset(cell_iface->bearer.name, 0, sizeof(cell_iface->bearer.name));
+        reset_libmm_cell_bearer(&cell_iface->bearer);
     }
     if(cell_iface->bearer_object) {
         g_object_unref(cell_iface->bearer_object);
@@ -159,6 +162,7 @@ static void detach_modem_from_cell_iface(libmm_cell_iface_t* cell_iface) {
     memset(&cell_iface->name, 0, sizeof(cell_iface->name));
     g_object_unref(cell_iface->modem_object);
     cell_iface->modem_object = NULL;
+    cell_iface->reconnect_timer_armed = false;
 
     /* Reset operational status */
     strcpy(cell_iface->status, "NotPresent");
@@ -530,6 +534,7 @@ mm_modem_run_sync (MMModem* modem, libmm_cell_iface_t* cell_iface, gboolean conn
 delete_bearer:
             g_clear_error(&error);
             cell_iface->bearer.connected = false;
+            mm_bearer_disconnect_sync(cell_iface->bearer_object, NULL, NULL);
             delete_result = mm_modem_delete_bearer_sync(modem, cell_iface->bearer.name, NULL, &error);
             if(!connect_flag) {
                 result = delete_result;
@@ -541,7 +546,8 @@ delete_bearer:
             }
 
             /* Clear the bearer information from the interface entry */
-            memset(&cell_iface->bearer, 0, sizeof(cell_iface->bearer));
+            memset(cell_iface->bearer.name, 0, sizeof(cell_iface->bearer.name));
+            reset_libmm_cell_bearer(&cell_iface->bearer);
             g_object_unref(cell_iface->bearer_object);
             cell_iface->bearer_object = NULL;
         }
@@ -570,34 +576,47 @@ libmm_bearer_method_build_string(MMBearerIpMethod method) {
 static bool
 libmm_fetch_bearer_info_sync_ipcfg(MMBearerIpConfig* ip_config, libmm_cell_bearer_ipcfg_t* cell_bearer_ipcfg) {
     bool rc = false;
-    const gchar* method = libmm_bearer_method_build_string(mm_bearer_ip_config_get_method(ip_config));
-    strncpy(cell_bearer_ipcfg->method, method, sizeof(cell_bearer_ipcfg->method) - 1);
-    if(mm_bearer_ip_config_get_method(ip_config) != MM_BEARER_IP_METHOD_UNKNOWN) {
+    cell_bearer_ipcfg->method = mm_bearer_ip_config_get_method(ip_config);
+    if(cell_bearer_ipcfg->method != MM_BEARER_IP_METHOD_UNKNOWN) {
         const gchar* address = mm_bearer_ip_config_get_address(ip_config);
         const gchar* gateway = mm_bearer_ip_config_get_gateway(ip_config);
+        int ip_family = ipat_text_family(address);
         guint prefixlen = mm_bearer_ip_config_get_prefix(ip_config);
+        uint prefixlen_max = (ip_family == AF_INET) ? 30 : 64;
+
+        when_false((cell_bearer_ipcfg->method == MM_BEARER_IP_METHOD_DHCP) ||
+                   (cell_bearer_ipcfg->method == MM_BEARER_IP_METHOD_STATIC &&
+                    ip_family != AF_INET_INVALID && 0 < prefixlen && prefixlen <= prefixlen_max), exit);
 
         strncpy(cell_bearer_ipcfg->addr, address ? address : "", sizeof(cell_bearer_ipcfg->addr) - 1);
         strncpy(cell_bearer_ipcfg->gateway, gateway ? gateway : "", sizeof(cell_bearer_ipcfg->gateway) - 1);
 
         strncpy(cell_bearer_ipcfg->prefix, "", sizeof(cell_bearer_ipcfg->prefix) - 1);
-        int ip_family = ipat_text_family(cell_bearer_ipcfg->addr);
-        if(ip_family != AF_INET_INVALID) {
-            char* prefix = ipat_text_mask_create(ip_family, prefixlen, ipat_bits_upper, ip_family == AF_INET6);
-            if(prefix != NULL) {
-                strncpy(cell_bearer_ipcfg->prefix, prefix, sizeof(cell_bearer_ipcfg->prefix) - 1);
-                free(prefix);
-            }
+        char* pref_or_mask = NULL;
+        char prefixlen_str[4] = { '\0' };
+        switch(ip_family) {
+        case AF_INET:
+            pref_or_mask = ipat_text_mask_create(ip_family, prefixlen, ipat_bits_upper, false);
+            break;
+        case AF_INET6:
+            pref_or_mask = ipat_text_mask_apply_direct(cell_bearer_ipcfg->addr, prefixlen, ipat_bits_upper, ipat_oper_and, false);
+            snprintf(prefixlen_str, sizeof(prefixlen_str) - 1, "%d", (unsigned char) prefixlen);
+            pref_or_mask = realloc(pref_or_mask, strlen(pref_or_mask) + strlen(prefixlen_str) + 2);
+            strncat(pref_or_mask, "/", 1);
+            strncat(pref_or_mask, prefixlen_str, strlen(prefixlen_str));
+            break;
+        default:
+            break;
         }
+        strncpy(cell_bearer_ipcfg->prefix, pref_or_mask ? pref_or_mask : "", sizeof(cell_bearer_ipcfg->prefix) - 1);
+        free(pref_or_mask);
 
         cell_bearer_ipcfg->mtu = mm_bearer_ip_config_get_mtu(ip_config);
 
-        int prefixlen_max = (ip_family == AF_INET) ? 30 : 64;
-        if((address != NULL) && *address && prefixlen_max) {
-            rc = true; /* bearer config is supported */
-        }
+        rc = true; /* bearer config is supported */
     }
 
+exit:
     return rc;
 }
 
@@ -630,7 +649,7 @@ exit:
 
 static bool
 libmm_fetch_bearer_info_sync(MMBearer* bearer, libmm_cell_bearer_t* cell_bearer) {
-    bool rc = false;
+    bool rc4 = false, rc6 = false;
     MMBearerIpConfig* ipv4_config = NULL;
     MMBearerIpConfig* ipv6_config = NULL;
 
@@ -638,25 +657,29 @@ libmm_fetch_bearer_info_sync(MMBearer* bearer, libmm_cell_bearer_t* cell_bearer)
     when_null(bearer, exit);
     SAH_TRACEZ_INFO(ME, "Fetching info for bearer name %s", cell_bearer->name);
 
-    memset(cell_bearer->dns_servers, 0, sizeof(cell_bearer->dns_servers));
+    reset_libmm_cell_bearer(cell_bearer);
 
     ipv4_config = mm_bearer_get_ipv4_config(bearer);
     if(ipv4_config) {
-        rc = libmm_fetch_bearer_info_sync_ipcfg(ipv4_config, &cell_bearer->ipv4);
-        append_csv(cell_bearer->dns_servers, mm_bearer_ip_config_get_dns(ipv4_config), sizeof(cell_bearer->dns_servers));
+        rc4 = libmm_fetch_bearer_info_sync_ipcfg(ipv4_config, &cell_bearer->ipv4);
+        if(rc4) {
+            append_csv(cell_bearer->dns_servers, mm_bearer_ip_config_get_dns(ipv4_config), sizeof(cell_bearer->dns_servers));
+        }
     }
 
     ipv6_config = mm_bearer_get_ipv6_config(bearer);
     if(ipv6_config) {
-        rc = libmm_fetch_bearer_info_sync_ipcfg(ipv6_config, &cell_bearer->ipv6) || rc;
-        append_csv(cell_bearer->dns_servers, mm_bearer_ip_config_get_dns(ipv6_config), sizeof(cell_bearer->dns_servers));
+        rc6 = libmm_fetch_bearer_info_sync_ipcfg(ipv6_config, &cell_bearer->ipv6);
+        if(rc6) {
+            append_csv(cell_bearer->dns_servers, mm_bearer_ip_config_get_dns(ipv6_config), sizeof(cell_bearer->dns_servers));
+        }
     }
 
 exit:
     g_object_unref(ipv4_config);
     g_object_unref(ipv6_config);
 
-    return rc;
+    return rc4 || rc6;
 }
 
 
@@ -1078,6 +1101,15 @@ exit:
     return rv;
 }
 
+static void reset_libmm_cell_bearer(libmm_cell_bearer_t* bearer) {
+    memset(bearer->dns_servers, 0, sizeof(bearer->dns_servers));
+    bearer->connected = false;
+    memset(&bearer->ipv4, 0, sizeof(bearer->ipv4));
+    bearer->ipv4.method = MM_BEARER_IP_METHOD_UNKNOWN;
+    memset(&bearer->ipv6, 0, sizeof(bearer->ipv6));
+    bearer->ipv6.method = MM_BEARER_IP_METHOD_UNKNOWN;
+}
+
 static int init_libmm_cell_iface(libmm_cell_iface_t* cell_iface, const char* obj_path, const char* netdev_name) {
     int rv = -1;
 
@@ -1096,6 +1128,8 @@ static int init_libmm_cell_iface(libmm_cell_iface_t* cell_iface, const char* obj
     cell_iface->rsrq = RSRQ_5GNR_LOWER_LIMIT_LEVEL;
     strcpy(cell_iface->usim.status, "None");
     strcpy(cell_iface->usim.pin_check, "Off");
+    cell_iface->bearer.ipv4.method = MM_BEARER_IP_METHOD_UNKNOWN;
+    cell_iface->bearer.ipv6.method = MM_BEARER_IP_METHOD_UNKNOWN;
 
     if(libmm_fetch_modem_info_sync(cell_iface)) {
         strcpy(cell_iface->status, "Down");
@@ -1199,11 +1233,26 @@ int libmm_iface_destroy_all(UNUSED const char* function_name,
     return 0;
 }
 
+static MMBearerIpFamily
+libmm_bearer_ipfamily_from_string(const char* ip_family) {
+    if(strcmp(ip_family, "ipv4") == 0) {
+        return MM_BEARER_IP_FAMILY_IPV4;
+    } else if(strcmp(ip_family, "ipv6") == 0) {
+        return MM_BEARER_IP_FAMILY_IPV6;
+    } else if(strcmp(ip_family, "ipv4v6") == 0) {
+        return MM_BEARER_IP_FAMILY_IPV4V6;
+    } else {
+        return MM_BEARER_IP_FAMILY_NONE;
+    }
+}
+
 int libmm_iface_set(UNUSED const char* function_name,
                     amxc_var_t* args,
                     UNUSED amxc_var_t* ret) {
     MMModem* modem = NULL;
+    MMModem3gpp* modem_3gpp = NULL;
     MMModemSignal* modem_signal = NULL;
+    MMBearerProperties* init_bearer_props_3gpp = NULL;
     GError* error = NULL;
     int retval = -1;
     const char* obj_path = NULL;
@@ -1223,6 +1272,7 @@ int libmm_iface_set(UNUSED const char* function_name,
     /* Locate modem */
     if(cell_iface->modem_object) {
         modem = mm_object_get_modem(cell_iface->modem_object);
+        modem_3gpp = mm_object_get_modem_3gpp(cell_iface->modem_object);
         modem_signal = mm_object_get_modem_signal(cell_iface->modem_object);
     }
 
@@ -1231,11 +1281,24 @@ int libmm_iface_set(UNUSED const char* function_name,
         bool prev_enable = cell_iface->enable;
         cell_iface->enable = GET_BOOL(args, "Enable");
         if(cell_iface->enable && !prev_enable) {
+            if(modem_3gpp) {
+                init_bearer_props_3gpp = mm_modem_3gpp_get_initial_eps_bearer_settings(modem_3gpp);
+                if(init_bearer_props_3gpp && (mm_bearer_properties_get_ip_type(init_bearer_props_3gpp) != MM_BEARER_IP_FAMILY_IPV4V6)) {
+                    mm_bearer_properties_set_ip_type(init_bearer_props_3gpp, MM_BEARER_IP_FAMILY_IPV4V6);
+                    if(!mm_modem_3gpp_set_initial_eps_bearer_settings_sync(modem_3gpp, init_bearer_props_3gpp, NULL, &error)) {
+                        SAH_TRACEZ_ERROR(ME, "mm_modem_3gpp_set_initial_eps_bearer_settings_sync: failed with %s", error ? error->message : "unknown error");
+                        g_clear_error(&error);
+                    }
+                }
+            }
+
             g_object_unref(cell_iface->bearer_properties);
             cell_iface->bearer_properties = mm_bearer_properties_new();
             if(cell_iface->bearer_properties) {
-                SAH_TRACEZ_NOTICE(ME, "Connecting interface: %s APN:%s", cell_iface->name, GET_CHAR(args, "APN"));
+                SAH_TRACEZ_NOTICE(ME, "Connecting interface: %s APN:%s IP-Type:%s", cell_iface->name, GET_CHAR(args, "APN"), GET_CHAR(args, "IPType"));
                 mm_bearer_properties_set_apn(cell_iface->bearer_properties, GET_CHAR(args, "APN"));
+                MMBearerIpFamily iptype = libmm_bearer_ipfamily_from_string(GET_CHAR(args, "IPType"));
+                mm_bearer_properties_set_ip_type(cell_iface->bearer_properties, iptype);
                 mm_bearer_properties_set_allow_roaming(cell_iface->bearer_properties, GET_BOOL(args, "RoamingEnabled"));
                 mm_bearer_properties_set_user(cell_iface->bearer_properties, GET_CHAR(args, "Username"));
                 mm_bearer_properties_set_password(cell_iface->bearer_properties, GET_CHAR(args, "Password"));
@@ -1284,6 +1347,8 @@ exit:
     g_clear_error(&error);
     g_object_unref(modem_signal);
     g_object_unref(modem);
+    g_object_unref(modem_3gpp);
+    g_object_unref(init_bearer_props_3gpp);
     return retval;
 }
 
@@ -1467,7 +1532,7 @@ int libmm_bearer_retrieve(UNUSED const char* function_name,
         SAH_TRACEZ_INFO(ME, "get data for %s", cell_iface->bearer.name);
 
         /* Check bearer config is supported */
-        if(!libmm_fetch_bearer_info_sync(cell_iface->bearer_object, &cell_iface->bearer)) {
+        if(!libmm_fetch_bearer_info_sync(cell_iface->bearer_object, &cell_iface->bearer) && !cell_iface->unsupported_bearer_config) {
             SAH_TRACEZ_ERROR(ME, "Bearer %s configuration not supported", cell_iface->bearer.name);
 
             /* Disconnect the modem and don't attempt to reconnect anymore */
@@ -1485,7 +1550,7 @@ int libmm_bearer_retrieve(UNUSED const char* function_name,
     amxc_var_add_key(cstring_t, ret, "DNSServers", cell_iface->bearer.dns_servers);
     ipv4_addr = amxc_var_add_new_key(ret, "IPv4");
     amxc_var_set_type(ipv4_addr, AMXC_VAR_ID_HTABLE);
-    amxc_var_add_key(cstring_t, ipv4_addr, "Method", cell_iface->bearer.ipv4.method);
+    amxc_var_add_key(cstring_t, ipv4_addr, "Method", libmm_bearer_method_build_string(cell_iface->bearer.ipv4.method));
     amxc_var_add_key(cstring_t, ipv4_addr, "Address", cell_iface->bearer.ipv4.addr);
     amxc_var_add_key(cstring_t, ipv4_addr, "GatewayIPAddress", cell_iface->bearer.ipv4.gateway);
     amxc_var_add_key(cstring_t, ipv4_addr, "SubnetMask", cell_iface->bearer.ipv4.prefix);
@@ -1493,7 +1558,7 @@ int libmm_bearer_retrieve(UNUSED const char* function_name,
 
     ipv6_addr = amxc_var_add_new_key(ret, "IPv6");
     amxc_var_set_type(ipv6_addr, AMXC_VAR_ID_HTABLE);
-    amxc_var_add_key(cstring_t, ipv6_addr, "Method", cell_iface->bearer.ipv6.method);
+    amxc_var_add_key(cstring_t, ipv6_addr, "Method", libmm_bearer_method_build_string(cell_iface->bearer.ipv6.method));
     amxc_var_add_key(cstring_t, ipv6_addr, "Address", cell_iface->bearer.ipv6.addr);
     amxc_var_add_key(cstring_t, ipv6_addr, "NextHop", cell_iface->bearer.ipv6.gateway);
     amxc_var_add_key(cstring_t, ipv6_addr, "Prefix", cell_iface->bearer.ipv6.prefix);
@@ -1523,6 +1588,7 @@ libmm_modem_reconnect(MMModem* modem) {
     cell_iface = find_libmm_cell_iface_by_name(modem_path);
     when_null(cell_iface, exit);
 
+    cell_iface->reconnect_timer_armed = false;
     when_true(!cell_iface->enable ||
               cell_iface->modem_object == NULL ||
               cell_iface->bearer_properties == NULL ||
@@ -1580,7 +1646,7 @@ libmm_modem_state_changed (MMModem* modem,
 
     /* Handle only the disconnecting events */
     when_true((old_state != MM_MODEM_STATE_CONNECTING && old_state != MM_MODEM_STATE_CONNECTED) ||
-              new_state != MM_MODEM_STATE_DISCONNECTING, exit);
+              (new_state != MM_MODEM_STATE_DISCONNECTING && new_state != MM_MODEM_STATE_ENABLED), exit);
 
     cell_iface = find_libmm_cell_iface_by_name(modem_path);
     when_null(cell_iface, exit);
@@ -1588,7 +1654,9 @@ libmm_modem_state_changed (MMModem* modem,
     /* Attempt to reconnect bearer only when interface is enabled and bearer config is supported */
     when_true(!cell_iface->enable ||
               cell_iface->bearer_properties == NULL ||
-              cell_iface->unsupported_bearer_config, exit);
+              cell_iface->unsupported_bearer_config ||
+              cell_iface->reconnect_timer_armed ||
+              mm_modem_get_state(modem) == MM_MODEM_STATE_CONNECTED, exit);
 
     /* Delete the current bearer */
     mm_modem_run_sync(modem, cell_iface, FALSE);
@@ -1597,6 +1665,7 @@ libmm_modem_state_changed (MMModem* modem,
      * manager enough time to update LastChange */
     SAH_TRACEZ_NOTICE(ME, "Will attempt modem %s reconnection in %d seconds", modem_path, MODEM_RECONNECT_PERIOD);
     g_timeout_add_seconds_once(MODEM_RECONNECT_PERIOD, (GSourceOnceFunc) libmm_modem_reconnect, g_object_ref(modem));
+    cell_iface->reconnect_timer_armed = true;
 
     /* Instruct cellular manager to update Cellular.Interface object state */
     libmm_dm_read_interface_last_change(cell_iface);
