@@ -600,7 +600,7 @@ libmm_fetch_bearer_info_sync_ipcfg(MMBearerIpConfig* ip_config, libmm_cell_beare
             break;
         case AF_INET6:
             pref_or_mask = ipat_text_mask_apply_direct(cell_bearer_ipcfg->addr, prefixlen, ipat_bits_upper, ipat_oper_and, false);
-            snprintf(prefixlen_str, sizeof(prefixlen_str) - 1, "%d", (unsigned char) prefixlen);
+            snprintf(prefixlen_str, sizeof(prefixlen_str) - 1, "%hhu", (unsigned char) prefixlen);
             pref_or_mask = realloc(pref_or_mask, strlen(pref_or_mask) + strlen(prefixlen_str) + 2);
             strncat(pref_or_mask, "/", 1);
             strncat(pref_or_mask, prefixlen_str, strlen(prefixlen_str));
