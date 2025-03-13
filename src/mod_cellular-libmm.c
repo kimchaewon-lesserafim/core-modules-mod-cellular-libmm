@@ -823,8 +823,6 @@ libmm_fetch_modem_info_sync(libmm_cell_iface_t* cell_iface) {
         SAH_TRACEZ_ERROR(ME, "Invalid MSISDN value '%s'", own_numbers_string ? own_numbers_string : "<NULL>");
     }
 
-    cell_iface->signal_quality_polling_rate = mm_modem_signal_get_rate(modem_signal);
-
     cell_iface->rssi = 0;
     cell_iface->rsrp = 0;
     cell_iface->rsrq = 0;
@@ -1317,8 +1315,8 @@ int libmm_iface_set(UNUSED const char* function_name,
             }
         }
         SAH_TRACEZ_INFO(ME, "Set enable=%d, status is %s", cell_iface->enable, cell_iface->status);
-    } else if(GET_ARG(args, "X_PRPL-COM_SignalQualityPollingRate")) {
-        cell_iface->signal_quality_polling_rate = GET_UINT32(args, "X_PRPL-COM_SignalQualityPollingRate");
+    } else if(GET_ARG(args, "SignalQualityPollingRate")) {
+        cell_iface->signal_quality_polling_rate = GET_UINT32(args, "SignalQualityPollingRate");
         if(modem_signal) {
             if(!mm_modem_signal_setup_sync(modem_signal,
                                            cell_iface->signal_quality_polling_rate,
@@ -1330,7 +1328,7 @@ int libmm_iface_set(UNUSED const char* function_name,
         } else {
             SAH_TRACEZ_ERROR(ME, "modem_signal is not initialized");
         }
-        SAH_TRACEZ_INFO(ME, "Set signal_quality_polling_rate=%u", cell_iface->signal_quality_polling_rate);
+        SAH_TRACEZ_INFO(ME, "Set signal_quality_polling_rate=%u", (unsigned) cell_iface->signal_quality_polling_rate);
     } else if(GET_ARG(args, "PreferredAccessTechnology")) {
         strncpy(cell_iface->preferred_access_tech, GET_CHAR(args, "PreferredAccessTechnology"), sizeof(cell_iface->preferred_access_tech) - 1);
         SAH_TRACEZ_INFO(ME, "Set preferred_access_tech=%s", cell_iface->preferred_access_tech);
@@ -1386,7 +1384,6 @@ int libmm_iface_retrieve(UNUSED const char* function_name,
     amxc_var_add_key(cstring_t, ret, "AvailableNetworks", cell_iface->available_networks);
     amxc_var_add_key(cstring_t, ret, "NetworkRequested", cell_iface->network_requested);
     amxc_var_add_key(cstring_t, ret, "NetworkInUse", cell_iface->network_in_use);
-    amxc_var_add_key(uint32_t, ret, "X_PRPL-COM_SignalQualityPollingRate", cell_iface->signal_quality_polling_rate);
     amxc_var_add_key(int32_t, ret, "RSSI", cell_iface->rssi);
     amxc_var_add_key(int32_t, ret, "RSRP", cell_iface->rsrp);
     amxc_var_add_key(int32_t, ret, "RSRQ", cell_iface->rsrq);
@@ -1717,6 +1714,26 @@ libmm_modem_added (UNUSED MMManager* manager,
     strncpy(cell_iface->name, modem_path, sizeof(cell_iface->name) - 1);
     g_object_unref(cell_iface->modem_object);
     cell_iface->modem_object = g_object_ref(obj);
+
+    /* Reconfigure signal quality polling rate */
+    if(cell_iface->signal_quality_polling_rate) {
+        GError* error = NULL;
+        MMModemSignal* modem_signal = mm_object_get_modem_signal(cell_iface->modem_object);
+
+        if(modem_signal) {
+            if(!mm_modem_signal_setup_sync(modem_signal,
+                                           cell_iface->signal_quality_polling_rate,
+                                           NULL,
+                                           &error)) {
+                SAH_TRACEZ_ERROR(ME, "mm_modem_signal_setup_sync: failed with %s", error ? error->message : "unknown error");
+            }
+        } else {
+            SAH_TRACEZ_ERROR(ME, "modem_signal is not initialized");
+        }
+
+        g_object_unref(modem_signal);
+        g_clear_error(&error);
+    }
 
     /* Reconfigure the SIM */
     if(*cell_iface->usim.pin) {
