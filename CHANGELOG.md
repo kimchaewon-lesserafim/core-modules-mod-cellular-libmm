@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 
+## Release v2.1.3 - 2025-03-14(14:31:05 +0000)
+
+### Other
+
+- [Module][mod-cellular-libmm] Replace prefix X_PRPL-COM by X_PRLPWARE-COM
+
 ## Release v2.1.2 - 2025-03-04(10:00:29 +0000)
 
 ### Other
