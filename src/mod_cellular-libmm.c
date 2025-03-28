@@ -291,7 +291,7 @@ exit:
     /* Start timer to
      *   - reattempt to obtain pointer to MManager object in case of error
      *   - check that modem manager daemon still runs after retrieving MManager object */
-    g_timeout_add_seconds(CHECK_MANAGER_OWNER_PERIOD, (GSourceFunc) check_manager_owner, task);
+    g_timeout_add(CHECK_MANAGER_OWNER_PERIOD * 1000, (GSourceFunc) check_manager_owner, task);
 }
 
 static void
@@ -1661,7 +1661,7 @@ libmm_modem_state_changed (MMModem* modem,
     /* Attempt reconnection after a short delay, which gives cellular
      * manager enough time to update LastChange */
     SAH_TRACEZ_NOTICE(ME, "Will attempt modem %s reconnection in %d seconds", modem_path, MODEM_RECONNECT_PERIOD);
-    g_timeout_add_seconds_once(MODEM_RECONNECT_PERIOD, (GSourceOnceFunc) libmm_modem_reconnect, g_object_ref(modem));
+    g_timeout_add_once(MODEM_RECONNECT_PERIOD * 1000, (GSourceOnceFunc) libmm_modem_reconnect, g_object_ref(modem));
     cell_iface->reconnect_timer_armed = true;
 
     /* Instruct cellular manager to update Cellular.Interface object state */
