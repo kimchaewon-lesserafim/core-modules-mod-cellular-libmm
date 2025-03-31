@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 
+## Release v2.1.4 - 2025-03-31(09:50:00 +0000)
+
+### Other
+
+- - Compatibility with glib2 v2.74.7
+
 ## Release v2.1.3 - 2025-03-14(14:31:05 +0000)
 
 ### Other
