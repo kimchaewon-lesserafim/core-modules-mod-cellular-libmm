@@ -18,6 +18,8 @@ configs:
     default: y
     type: bool
     description: "Build libmm Cellular Implementation"
+    select:
+      - CONFIG_MODEMMANAGER_WITH_MBIM
 
 makefiles:
   compile:
