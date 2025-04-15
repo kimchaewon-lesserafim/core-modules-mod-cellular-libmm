@@ -3,7 +3,7 @@ short_description: "SoC module to help handling Linux Cellular Implementation"
 long_description: "Separation of concern module to control the Linux Cellular interfaces via libmm (ModemManager)."
 
 type: module
-category: amx
+category: other
 
 urls:
   opensource: "https://gitlab.com/prpl-foundation/components/core/modules/mod-cellular-libmm"
