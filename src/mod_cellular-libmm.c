@@ -76,6 +76,7 @@
 
 #define CHECK_MANAGER_OWNER_PERIOD  60   /* seconds */
 #define MODEM_RECONNECT_PERIOD      30   /* seconds */
+#define ICCID_MIN_LENGTH 6
 
 static GMutex libmm_lock;
 static GDBusConnection* libmm_connection = NULL;
@@ -236,7 +237,7 @@ libmm_manager_new_ready (UNUSED GObject* source, GAsyncResult* res, GTask* task)
     g_mutex_lock(&libmm_lock);
 
     /* Shouldn't happen */
-    when_true(libmm_manager != NULL, exit);
+    when_true_trace(libmm_manager != NULL, exit, ERROR, "libmm_manager != NULL");
 
     manager = mm_manager_new_finish(res, &error);
     when_null_trace(manager, exit, ERROR, "Manager creation failed: %s",
@@ -714,7 +715,9 @@ copy_numeric_string(char* dst, const char* src, unsigned min_len, unsigned max_l
     res = (min_len <= i && i <= max_len);
 
 exit:
-    dst[res ? i : 0] = '\0';
+    if(dst != NULL) {
+        dst[res ? i : 0] = '\0';
+    }
     return res;
 }
 
@@ -746,7 +749,7 @@ libmm_fetch_usim_info_sync(MMModem* modem, libmm_cell_usim_t* cell_usim) {
         SAH_TRACEZ_ERROR(ME, "Invalid IMSI value '%s'", imsi ? imsi : "<NULL>");
     }
     if(!copy_numeric_string(cell_usim->iccid, iccid,
-                            6, sizeof(cell_usim->iccid) - 1, false)) {
+                            ICCID_MIN_LENGTH, sizeof(cell_usim->iccid) - 1, false)) {
         SAH_TRACEZ_ERROR(ME, "Invalid ICCID value '%s'", iccid ? iccid : "<NULL>");
     }
 
