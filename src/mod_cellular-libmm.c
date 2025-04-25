@@ -1715,6 +1715,26 @@ libmm_modem_added (UNUSED MMManager* manager,
     g_object_unref(cell_iface->modem_object);
     cell_iface->modem_object = g_object_ref(obj);
 
+    /* Reconfigure signal quality polling rate */
+    if(cell_iface->signal_quality_polling_rate) {
+        GError* error = NULL;
+        MMModemSignal* modem_signal = mm_object_get_modem_signal(cell_iface->modem_object);
+
+        if(modem_signal) {
+            if(!mm_modem_signal_setup_sync(modem_signal,
+                                           cell_iface->signal_quality_polling_rate,
+                                           NULL,
+                                           &error)) {
+                SAH_TRACEZ_ERROR(ME, "mm_modem_signal_setup_sync: failed with %s", error ? error->message : "unknown error");
+            }
+        } else {
+            SAH_TRACEZ_ERROR(ME, "modem_signal is not initialized");
+        }
+
+        g_object_unref(modem_signal);
+        g_clear_error(&error);
+    }
+
     /* Reconfigure the SIM */
     if(*cell_iface->usim.pin) {
         GError* error = NULL;
