@@ -517,14 +517,18 @@ mm_modem_run_sync (MMModem* modem, libmm_cell_iface_t* cell_iface, gboolean conn
 
         /* Connect bearer */
         result = mm_bearer_connect_sync(cell_iface->bearer_object, NULL, &error);
+        if(result) {
+            cell_iface->bearer.connected = true;
+            SAH_TRACEZ_INFO(ME, "Bearer %s has been connected", cell_iface->bearer.name);
+        } else {
+            SAH_TRACEZ_ERROR(ME, "Bearer %s connection failed with error: %s",
+                             cell_iface->bearer.name, error ? error->message : "unknown");
 
-        /* Delete bearer that failed to connect */
-        when_false_trace(result, delete_bearer, ERROR, "Bearer %s connection failed with error: %s",
-                         cell_iface->bearer.name, error ? error->message : "unknown");
+            /* Fallthrough: Delete bearer that failed to connect */
+        }
+    }
 
-        cell_iface->bearer.connected = true;
-        SAH_TRACEZ_INFO(ME, "Bearer %s has been connected", cell_iface->bearer.name);
-    } else {
+    if(!connect_flag || !result) {
         if(!cell_iface->enable) {
             /* Flush old bearer properties */
             g_object_unref(cell_iface->bearer_properties);
@@ -532,7 +536,7 @@ mm_modem_run_sync (MMModem* modem, libmm_cell_iface_t* cell_iface, gboolean conn
         }
 
         if(cell_iface->bearer.name[0]) {
-delete_bearer:
+
             g_clear_error(&error);
             cell_iface->bearer.connected = false;
             mm_bearer_disconnect_sync(cell_iface->bearer_object, NULL, NULL);
