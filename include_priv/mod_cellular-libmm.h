@@ -122,6 +122,7 @@ typedef struct _cell_libmm_usim {
     char msisdn[16];
     char pin_check[16];
     char pin[5];
+    bool unlocked;
 } libmm_cell_usim_t;
 
 typedef struct _cell_libmm_iface {

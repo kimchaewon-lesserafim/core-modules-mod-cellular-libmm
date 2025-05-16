@@ -738,7 +738,7 @@ libmm_fetch_usim_info_sync(MMModem* modem, libmm_cell_usim_t* cell_usim) {
                           error ? error->message : "unknown");
     }
 
-    strcpy(cell_usim->status, sim != NULL && mm_sim_get_active(sim) ? "Valid" : "None");
+    strcpy(cell_usim->status, sim != NULL && mm_sim_get_active(sim) ? (cell_usim->unlocked ? "Valid" : "Available") : "None");
     imsi = sim != NULL ? mm_sim_get_imsi(sim) : NULL;
     iccid = sim != NULL ? mm_sim_get_identifier(sim) : NULL;
     if(!copy_numeric_string(cell_usim->imsi, imsi,
@@ -1087,6 +1087,7 @@ static int assign_modem_to_cell_iface(libmm_cell_iface_t* cell_iface) {
         SAH_TRACEZ_NOTICE(ME, "Assign modem %s to libmm cell iface %s", modem_path, cell_iface->object_path);
         strncpy(cell_iface->name, modem_path, sizeof(cell_iface->name) - 1);
         cell_iface->modem_object = g_object_ref(obj);
+        cell_iface->usim.unlocked = (mm_modem_get_unlock_required(modem) != MM_MODEM_LOCK_SIM_PIN);
         rv = 0;
         break;
 
@@ -1403,6 +1404,9 @@ int libmm_usim_set(UNUSED const char* function_name,
     int retval = -1;
     const char* obj_path = NULL;
     libmm_cell_iface_t* cell_iface = NULL;
+    MMModem* modem = NULL;
+    MMSim* sim = NULL;
+    GError* error = NULL;
 
     g_mutex_lock(&libmm_lock);
 
@@ -1417,50 +1421,69 @@ int libmm_usim_set(UNUSED const char* function_name,
     when_null_trace(cell_iface, exit, ERROR, "libmm cell interface %s not found", obj_path);
 
     SAH_TRACEZ_INFO(ME, "Setting for USIM %s", cell_iface->usim.name);
+    modem = mm_object_get_modem(cell_iface->modem_object);
+    if(modem) {
+        sim = mm_modem_get_sim_sync(modem, NULL, &error);
+        if(sim == NULL) {
+            SAH_TRACEZ_ERROR(ME, "Failed to retrieve SIM object with %s error",
+                             error ? error->message : "unknown");
+        }
+    }
 
     if(GET_ARG(args, "PIN")) {
         strncpy(cell_iface->usim.pin, GET_CHAR(args, "PIN"), sizeof(cell_iface->usim.pin) - 1);
         SAH_TRACEZ_INFO(ME, "Provided pin=%s", cell_iface->usim.pin);
+
+        // Unlock the SIM if needed
+        if(!cell_iface->usim.unlocked && (sim != NULL)) {
+            g_clear_error(&error);
+            if(mm_sim_send_pin_sync(sim, cell_iface->usim.pin, NULL, &error)) {
+                SAH_TRACEZ_NOTICE(ME, "SIM accepted the PIN code");
+                cell_iface->usim.unlocked = true;
+            } else {
+                SAH_TRACEZ_ERROR(ME, "SIM refused the PIN code with %s error",
+                                 error ? error->message : "unknown");
+            }
+        }
     }
 
     if(GET_ARG(args, "PINCheck")) {
-        const char* pin_check_value = GET_CHAR(args, "PINCheck");
-        if(*cell_iface->usim.pin) {
-            GError* error = NULL;
-            MMSim* sim = mm_modem_get_sim_sync(mm_object_peek_modem(cell_iface->modem_object), NULL, &error);
+        bool enable_pin_check = (strcmp(GET_CHAR(args, "PINCheck"), "Off") != 0);
+        if(!enable_pin_check || *cell_iface->usim.pin) {
+            // We support only check the PIN with first access after (re)boot
+            strncpy(cell_iface->usim.pin_check, enable_pin_check ? "Reboot" : "Off", sizeof(cell_iface->usim.pin_check) - 1);
+            SAH_TRACEZ_INFO(ME, "Setting pin_check to %s", cell_iface->usim.pin_check);
 
-            SAH_TRACEZ_INFO(ME, "Setting pin_check to %s", pin_check_value);
-            if(strcmp(pin_check_value, "Off") == 0) {
-                if((sim == NULL) || mm_sim_disable_pin_sync(sim, cell_iface->usim.pin, NULL, &error)) {
-                    SAH_TRACEZ_NOTICE(ME, "PIN Check is disabled");
-                    strncpy(cell_iface->usim.pin_check, pin_check_value, sizeof(cell_iface->usim.pin_check) - 1);
+            if(cell_iface->usim.unlocked && (sim != NULL) && *cell_iface->usim.pin) {
+                g_clear_error(&error);
+                if(enable_pin_check) {
+                    if(mm_sim_enable_pin_sync(sim, cell_iface->usim.pin, NULL, &error)) {
+                        SAH_TRACEZ_NOTICE(ME, "PIN Check is enabled");
+                    } else {
+                        SAH_TRACEZ_ERROR(ME, "Failed to enable PIN Check with %s error",
+                                         error ? error->message : "unknown");
+                    }
                 } else {
-                    SAH_TRACEZ_ERROR(ME, "Failed to disable PIN Check with %s error",
-                                     error ? error->message : "unknown");
-                }
-            } else { // We support only check the PIN with first access after (re)boot
-                if((sim == NULL) || mm_sim_enable_pin_sync(sim, cell_iface->usim.pin, NULL, &error)) {
-                    SAH_TRACEZ_NOTICE(ME, "PIN Check is enabled");
-                    strncpy(cell_iface->usim.pin_check, "Reboot", sizeof(cell_iface->usim.pin_check) - 1);
-                } else {
-                    SAH_TRACEZ_ERROR(ME, "Failed to enable PIN Check with %s error",
-                                     error ? error->message : "unknown");
+                    if(mm_sim_disable_pin_sync(sim, cell_iface->usim.pin, NULL, &error)) {
+                        SAH_TRACEZ_NOTICE(ME, "PIN Check is disabled");
+                    } else {
+                        SAH_TRACEZ_ERROR(ME, "Failed to disable PIN Check with %s error",
+                                         error ? error->message : "unknown");
+                    }
                 }
             }
-
-            g_object_unref(sim);
-            g_clear_error(&error);
-            g_object_unref(sim);
-        } else if(strcmp(pin_check_value, "Off") == 0) {
-            strncpy(cell_iface->usim.pin_check, pin_check_value, sizeof(cell_iface->usim.pin_check) - 1);
         } else {
-            SAH_TRACEZ_ERROR(ME, "PIN has to be provided to set PINCheck");
+            SAH_TRACEZ_ERROR(ME, "PIN has to be provided to set PINCheck to Reboot");
         }
     }
     retval = 0;
 
 exit:
     g_mutex_unlock(&libmm_lock);
+
+    g_object_unref(sim);
+    g_object_unref(modem);
+    g_clear_error(&error);
     return retval;
 }
 
@@ -1736,23 +1759,39 @@ libmm_modem_added (UNUSED MMManager* manager,
     }
 
     /* Reconfigure the SIM */
+    cell_iface->usim.unlocked = (mm_modem_get_unlock_required(modem) != MM_MODEM_LOCK_SIM_PIN);
     if(*cell_iface->usim.pin) {
         GError* error = NULL;
         MMSim* sim = mm_modem_get_sim_sync(modem, NULL, &error);
 
         if(sim) {
-            if(strcmp(cell_iface->usim.pin_check, "Off") == 0) {
-                if(mm_sim_disable_pin_sync(sim, cell_iface->usim.pin, NULL, &error)) {
-                    SAH_TRACEZ_NOTICE(ME, "PIN Check is disabled");
-                } else {
-                    SAH_TRACEZ_ERROR(ME, "Failed to disable PIN Check with %s error",
-                                     error ? error->message : "unknown");
+            if(cell_iface->usim.unlocked) {
+                if(strcmp(cell_iface->usim.pin_check, "Off") != 0) {
+                    // We support only check the PIN with first access after (re)boot
+                    if(mm_sim_enable_pin_sync(sim, cell_iface->usim.pin, NULL, &error)) {
+                        SAH_TRACEZ_NOTICE(ME, "PIN Check is enabled");
+                        strncpy(cell_iface->usim.pin_check, "Reboot", sizeof(cell_iface->usim.pin_check) - 1);
+                    } else {
+                        SAH_TRACEZ_ERROR(ME, "Failed to enable PIN Check with %s error",
+                                         error ? error->message : "unknown");
+                    }
                 }
-            } else { // We support only check the PIN with first access after (re)boot
-                if(mm_sim_enable_pin_sync(sim, cell_iface->usim.pin, NULL, &error)) {
-                    SAH_TRACEZ_NOTICE(ME, "PIN Check is enabled");
+            } else {
+                if(mm_sim_send_pin_sync(sim, cell_iface->usim.pin, NULL, &error)) {
+                    SAH_TRACEZ_NOTICE(ME, "SIM accepted the PIN code");
+                    cell_iface->usim.unlocked = true;
+
+                    g_clear_error(&error);
+                    if(strcmp(cell_iface->usim.pin_check, "Off") == 0) {
+                        if(mm_sim_disable_pin_sync(sim, cell_iface->usim.pin, NULL, &error)) {
+                            SAH_TRACEZ_NOTICE(ME, "PIN Check is disabled");
+                        } else {
+                            SAH_TRACEZ_ERROR(ME, "Failed to disable PIN Check with %s error",
+                                             error ? error->message : "unknown");
+                        }
+                    }
                 } else {
-                    SAH_TRACEZ_ERROR(ME, "Failed to enable PIN Check with %s error",
+                    SAH_TRACEZ_ERROR(ME, "SIM refused the PIN code with %s error",
                                      error ? error->message : "unknown");
                 }
             }
