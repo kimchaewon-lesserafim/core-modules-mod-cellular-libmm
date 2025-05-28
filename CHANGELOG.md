@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 
+## Release v2.1.5 - 2025-05-28(16:24:37 +0000)
+
+### Other
+
+- - cellular manager fail to unlock SIM
+
 ## Release v2.1.4 - 2025-03-31(09:50:00 +0000)
 
 ### Other
